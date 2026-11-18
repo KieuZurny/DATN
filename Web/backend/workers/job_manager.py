@@ -1,0 +1,947 @@
+"""
+Bounded Background Job Worker & Lifecycle Manager (Section 4 & Section 7).
+
+Executes heavy simulation, test suite, SNR sweep, and dataset generation tasks
+in a bounded worker thread/process without blocking HTTP requests.
+Supports real unit-based progress callbacks (never fake timers), safe cancellation,
+and incomplete artifact marking on failure/cancellation.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import threading
+import time
+import traceback
+from typing import Any, Dict
+import uuid
+
+from Web.backend.adapters.ofdm_adapter import (
+    execute_snr_sweep,
+    simulate_frame_with_full_diagnostics,
+    validate_and_derive_config,
+)
+from Web.backend.paths import get_environment_info, get_runs_dir, get_cnn_runs_dir
+from ofdm.project_paths import resolve_project_path, stored_project_path
+from Web.backend.repositories.db import (
+    get_connection,
+    get_job,
+    get_run,
+    insert_job,
+    insert_run,
+    register_artifact,
+    update_job,
+    update_run,
+    utc_now_iso,
+)
+from Web.backend.services.dataset_service import (
+    generate_and_register_dataset,
+    resolve_effective_snr_list,
+    validate_and_import_dataset_from_path,
+)
+from Web.backend.services.pytest_service import run_pytest_suite
+from Web.backend.services.run_service import (
+    write_single_frame_artifacts,
+    write_snr_sweep_artifacts,
+)
+
+
+SUPPORTED_JOB_TYPES = {
+    "single_frame",
+    "test_suite",
+    "snr_sweep",
+    "dataset_generate",
+    "dataset_validate",
+    "cnn_train",
+    "cnn_evaluate",
+}
+
+class JobManager:
+    """Manages job queueing, bounded worker execution, progress reporting, and cancellation."""
+
+    def __init__(self, max_workers: int = 1) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ofdm_lab_worker")
+        self._lock = threading.Lock()
+        self._cancel_flags: Dict[str, threading.Event] = {}
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        with self._lock:
+            ev = self._cancel_flags.get(job_id)
+            return bool(ev and ev.is_set())
+
+    def request_cancel(self, job_id: str) -> Dict[str, Any]:
+        """Request cancellation of a queued or running job."""
+        job = get_job(job_id)
+        if not job:
+            raise ValueError(f"Không tìm thấy job với ID '{job_id}'.")
+
+        status = job["status"]
+        if status in {"succeeded", "failed", "cancelled", "interrupted"}:
+            return job
+
+        with self._lock:
+            has_active_worker = job_id in self._cancel_flags
+            if not has_active_worker:
+                self._cancel_flags[job_id] = threading.Event()
+            self._cancel_flags[job_id].set()
+
+        if status == "queued" or not has_active_worker:
+            now_str = utc_now_iso()
+            update_job(
+                job_id,
+                {
+                    "status": "cancelled",
+                    "current_step": "Đã hủy theo yêu cầu người dùng.",
+                    "finished_at": now_str,
+                },
+            )
+            update_run(
+                job["run_id"],
+                {
+                    "status": "cancelled",
+                    "finished_at": now_str,
+                },
+            )
+        else:
+            update_job(
+                job_id,
+                {
+                    "status": "cancelling",
+                    "current_step": "Đang yêu cầu dừng tại ranh giới an toàn...",
+                },
+            )
+            update_run(job["run_id"], {"status": "cancelling"})
+        return get_job(job_id) or job
+
+    def submit_job(self, job_type: str, request_payload: Dict[str, Any], sync: bool = False) -> Dict[str, Any]:
+        """Validate job request, create `run` + `job` records in SQLite, and dispatch to worker."""
+        if job_type not in SUPPORTED_JOB_TYPES:
+            raise ValueError(
+                f"Loại job '{job_type}' không hợp lệ. Các loại được hỗ trợ: {sorted(SUPPORTED_JOB_TYPES)}"
+            )
+
+        # Pre-validate config if job requires OFDMConfig
+        raw_cfg = request_payload.get("config")
+        cfg_obj = None
+        if job_type in {"single_frame", "snr_sweep", "dataset_generate"}:
+            ok, cfg_obj, _, errs = validate_and_derive_config(raw_cfg or {})
+            if not ok or cfg_obj is None:
+                first_err = errs[0] if errs else {"field": "config", "reason": "Cấu hình không hợp lệ"}
+                raise ValueError(f"Lỗi cấu hình tại '{first_err['field']}': {first_err['reason']}")
+
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        env_info = get_environment_info()
+
+        title = self._build_run_title(job_type, request_payload, cfg_obj)
+        eff_snrs = self._extract_effective_snrs(job_type, request_payload, cfg_obj)
+        ch_type = request_payload.get("channel_type") or (
+            cfg_obj.channel_types[0] if cfg_obj and cfg_obj.channel_types else None
+        )
+
+        run_record = {
+            "run_id": run_id,
+            "job_id": job_id,
+            "run_type": job_type,
+            "title": title,
+            "status": "queued",
+            "created_at": now,
+            "config": cfg_obj.to_dict() if cfg_obj else (raw_cfg or {}),
+            "effective_snr_list": eff_snrs,
+            "seed": request_payload.get("seed_override") or (cfg_obj.seed if cfg_obj else None),
+            "channel_type": ch_type,
+            "modulations": request_payload.get("modulations") or (cfg_obj.modulations if cfg_obj else []),
+            "branch": request_payload.get("branch"),
+            "dataset_id": request_payload.get("dataset_id"),
+            "code_version": env_info["code_version"],
+            "environment": env_info,
+            "metrics": {},
+            "summary": {},
+            "logs_text": f"[{now}] Đã tạo tác vụ {job_type} (run_id={run_id}, job_id={job_id}).\n",
+        }
+        insert_run(run_record)
+
+        job_record = {
+            "job_id": job_id,
+            "run_id": run_id,
+            "job_type": job_type,
+            "status": "queued",
+            "current_step": "Đang chờ worker xử lý...",
+            "completed_units": None,
+            "total_units": None,
+            "progress_ratio": None,
+            "request": request_payload,
+            "created_at": now,
+        }
+        insert_job(job_record)
+
+        with self._lock:
+            self._cancel_flags[job_id] = threading.Event()
+
+        if sync:
+            self._execute_job_worker(job_id, run_id, job_type, request_payload)
+        else:
+            self._executor.submit(self._execute_job_worker, job_id, run_id, job_type, request_payload)
+
+        return get_job(job_id) or job_record
+
+    def _build_run_title(self, job_type: str, req: Dict[str, Any], cfg_obj: Any) -> str:
+        if job_type == "single_frame":
+            mod = req.get("mod_type", "16QAM")
+            ch = req.get("channel_type", "rayleigh")
+            snr = req.get("snr_db", 15.0)
+            return f"Mô phỏng 1 khung: {mod} | {ch.upper()} | SNR={snr} dB"
+        elif job_type == "test_suite":
+            grp = req.get("group_id", "all")
+            return f"Kiểm thử Pytest OFDM ({grp})"
+        elif job_type == "snr_sweep":
+            ch = req.get("channel_type", "rayleigh")
+            nf = req.get("num_frames_per_point", 20)
+            return f"Quét SNR ({ch.upper()}, {nf} khung/điểm)"
+        elif job_type == "dataset_generate":
+            name = req.get("dataset_name", "ofdm_dataset")
+            mode = req.get("snr_mode", "demo")
+            nf = req.get("num_frames_per_condition", 10)
+            return f"Sinh Dataset '{name}' (SNR: {mode}, {nf} khung/tổ hợp)"
+        elif job_type == "dataset_validate":
+            return f"Kiểm định Dataset ({req.get('npz_path', 'dataset')})"
+        elif job_type == "cnn_train":
+            br = req.get("branches") or req.get("branch", "C")
+            br_str = ", ".join(br) if isinstance(br, list) else str(br)
+            return f"Huấn luyện CNN (Nhánh {br_str}, {req.get('epochs', 30)} vòng)"
+        elif job_type == "cnn_evaluate":
+            return f"Đánh giá CNN trên tập {req.get('split', 'test').upper()}"
+        return f"Tác vụ {job_type}"
+
+    def _extract_effective_snrs(self, job_type: str, req: Dict[str, Any], cfg_obj: Any) -> list:
+        if job_type == "single_frame":
+            return [float(req.get("snr_db", 15.0))]
+        elif job_type == "snr_sweep":
+            return [float(x) for x in req.get("snr_list", cfg_obj.snr_db_range if cfg_obj else [0.0, 10.0, 20.0])]
+        elif job_type == "dataset_generate" and cfg_obj is not None:
+            mode = req.get("snr_mode", "demo")
+            custom = req.get("custom_snr_list")
+            try:
+                return resolve_effective_snr_list(cfg_obj, snr_mode=mode, custom_snr_list=custom)
+            except Exception:
+                return []
+        return []
+
+    def _mark_artifacts_incomplete(self, run_id: str) -> None:
+        with get_connection() as conn:
+            conn.execute("UPDATE artifacts SET complete = 0 WHERE run_id = ?", (run_id,))
+            conn.commit()
+
+    def _execute_job_worker(self, job_id: str, run_id: str, job_type: str, req: Dict[str, Any]) -> None:
+        started_iso = utc_now_iso()
+        start_perf = time.perf_counter()
+
+        if self.is_cancel_requested(job_id):
+            self._finalize_cancelled(job_id, run_id, started_iso, start_perf, "Đã hủy trước khi bắt đầu.")
+            return
+
+        update_job(
+            job_id,
+            {
+                "status": "running",
+                "started_at": started_iso,
+                "current_step": "Đang khởi chạy tác vụ...",
+            },
+        )
+        update_run(run_id, {"status": "running", "started_at": started_iso})
+
+        try:
+            if job_type == "single_frame":
+                self._run_single_frame_job(job_id, run_id, req)
+            elif job_type == "test_suite":
+                self._run_test_suite_job(job_id, run_id, req)
+            elif job_type == "snr_sweep":
+                self._run_snr_sweep_job(job_id, run_id, req)
+            elif job_type == "dataset_generate":
+                self._run_dataset_generate_job(job_id, run_id, req)
+            elif job_type == "dataset_validate":
+                self._run_dataset_validate_job(job_id, run_id, req)
+            elif job_type == "cnn_train":
+                self._run_cnn_train_job(job_id, run_id, req)
+            elif job_type == "cnn_evaluate":
+                self._run_cnn_evaluate_job(job_id, run_id, req)
+
+            if self.is_cancel_requested(job_id):
+                self._finalize_cancelled(job_id, run_id, started_iso, start_perf, "Đã hủy tác vụ.")
+                return
+
+            finished_iso = utc_now_iso()
+            duration = round(time.perf_counter() - start_perf, 4)
+            # Only mark succeeded AFTER all artifacts and metadata are written (Section 7)
+            update_run(
+                run_id,
+                {
+                    "status": "succeeded",
+                    "finished_at": finished_iso,
+                    "duration_sec": duration,
+                },
+            )
+            update_job(
+                job_id,
+                {
+                    "status": "succeeded",
+                    "current_step": "Hoàn tất thành công",
+                    "finished_at": finished_iso,
+                },
+            )
+        except Exception as exc:
+            if self.is_cancel_requested(job_id) or "hủy" in str(exc).lower() or "cancelled" in str(exc).lower():
+                self._finalize_cancelled(job_id, run_id, started_iso, start_perf, str(exc))
+            else:
+                finished_iso = utc_now_iso()
+                duration = round(time.perf_counter() - start_perf, 4)
+                err_msg = str(exc)
+                tb_text = traceback.format_exc()
+                self._mark_artifacts_incomplete(run_id)
+                existing_run = get_run(run_id)
+                prev_logs = existing_run["logs_text"] if existing_run else ""
+                update_run(
+                    run_id,
+                    {
+                        "status": "failed",
+                        "finished_at": finished_iso,
+                        "duration_sec": duration,
+                        "error_text": err_msg,
+                        "logs_text": f"{prev_logs}\n[{finished_iso}] LỖI: {err_msg}\n{tb_text}",
+                    },
+                )
+                update_job(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "current_step": "Thất bại",
+                        "error_text": err_msg,
+                        "finished_at": finished_iso,
+                    },
+                )
+        finally:
+            with self._lock:
+                self._cancel_flags.pop(job_id, None)
+
+    def _finalize_cancelled(
+        self, job_id: str, run_id: str, started_iso: str, start_perf: float, reason: str
+    ) -> None:
+        finished_iso = utc_now_iso()
+        duration = round(time.perf_counter() - start_perf, 4)
+        self._mark_artifacts_incomplete(run_id)
+        existing_run = get_run(run_id)
+        prev_logs = existing_run["logs_text"] if existing_run else ""
+        update_run(
+            run_id,
+            {
+                "status": "cancelled",
+                "finished_at": finished_iso,
+                "duration_sec": duration,
+                "error_text": reason,
+                "logs_text": f"{prev_logs}\n[{finished_iso}] ĐÃ HỦY: {reason}\n",
+            },
+        )
+        update_job(
+            job_id,
+            {
+                "status": "cancelled",
+                "current_step": "Đã hủy theo yêu cầu",
+                "error_text": reason,
+                "finished_at": finished_iso,
+            },
+        )
+
+    def _run_single_frame_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        _, cfg_obj, _, _ = validate_and_derive_config(req.get("config", {}))
+        assert cfg_obj is not None
+        mod_type = req.get("mod_type", cfg_obj.modulations[0])
+        channel_type = req.get("channel_type", cfg_obj.channel_types[0])
+        snr_db = float(req.get("snr_db", 15.0))
+        frame_id = int(req.get("frame_id", 1))
+        seed_override = req.get("seed_override")
+
+        update_job(
+            job_id,
+            {
+                "current_step": f"Đang mô phỏng khung #{frame_id} ({mod_type}, {channel_type}, SNR={snr_db} dB)...",
+                "completed_units": 0,
+                "total_units": 1,
+                "progress_ratio": 0.0,
+            },
+        )
+
+        frame_payload, raw_arrays = simulate_frame_with_full_diagnostics(
+            config=cfg_obj,
+            mod_type=mod_type,
+            channel_type=channel_type,
+            snr_db=snr_db,
+            frame_id=frame_id,
+            seed_override=seed_override,
+        )
+
+        write_single_frame_artifacts(run_id, frame_payload, raw_arrays)
+
+        meta = frame_payload["meta"]
+        metrics = {
+            "snr_nominal_db": meta["snr_nominal_db"],
+            "snr_measured_db": meta["snr_measured_db"],
+            "ber_c": meta["ber_C"],
+            "evm_b": meta["evm_B"],
+            "evm_c": meta["evm_C"],
+            "channel_nmse": meta["channel_nmse"],
+            "rms_a": meta["rms_A"],
+            "rms_b": meta["rms_B"],
+            "rms_c": meta["rms_C"],
+            "bit_errors": frame_payload["branches"]["C"]["bit_errors"],
+            "total_bits": frame_payload["branches"]["C"]["total_bits"],
+            "total_frame_samples": frame_payload["time_domain"]["total_tx_samples"],
+            "window_length": frame_payload["branches"]["window_length"],
+        }
+        log_msg = (
+            f"Đã mô phỏng xong khung #{frame_id}: {mod_type}, kênh={channel_type}, SNR danh định={snr_db} dB, "
+            f"SNR đo được={meta['snr_measured_db']:.2f} dB, NMSE={meta['channel_nmse']:.4e}, "
+            f"EVM_B={meta['evm_B']:.4f}, EVM_C={meta['evm_C']:.4f}, BER_C={meta['ber_C']:.4f}."
+        )
+        update_run(
+            run_id,
+            {
+                "metrics": metrics,
+                "summary": frame_payload,
+                "logs_text": log_msg,
+            },
+        )
+        update_job(job_id, {"completed_units": 1, "total_units": 1, "progress_ratio": 1.0})
+
+    def _run_test_suite_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        group_id = req.get("group_id", "all")
+        # Per Section 7: pytest does not report per-test completion callbacks while running,
+        # so progress_ratio stays None (indeterminate active status, no fake timer bar).
+        update_job(
+            job_id,
+            {
+                "current_step": f"Đang thực thi pytest cho nhóm '{group_id}' (xuất JUnit XML)...",
+                "completed_units": None,
+                "total_units": None,
+                "progress_ratio": None,
+            },
+        )
+
+        art_dir = get_runs_dir() / "artifacts" / run_id
+        report = run_pytest_suite(
+            group_id=group_id,
+            artifact_dir=art_dir,
+            cancel_check=lambda: self.is_cancel_requested(job_id),
+        )
+
+        xml_path = Path(report["junit_xml_path"])
+        log_path = Path(report["stdout_log_path"])
+        json_path = art_dir / "pytest_structured_report.json"
+        from Web.backend.repositories.db import json_dumps_safe
+
+        json_path.write_text(json_dumps_safe(report), encoding="utf-8")
+
+        if xml_path.exists():
+            register_artifact(
+                artifact_id=f"art_{run_id}_xml",
+                name="junit_report.xml",
+                kind="xml",
+                mime_type="application/xml",
+                file_path=xml_path,
+                run_id=run_id,
+            )
+        if log_path.exists():
+            register_artifact(
+                artifact_id=f"art_{run_id}_log",
+                name="pytest_output.log",
+                kind="log",
+                mime_type="text/plain",
+                file_path=log_path,
+                run_id=run_id,
+            )
+        register_artifact(
+            artifact_id=f"art_{run_id}_json",
+            name="pytest_structured_report.json",
+            kind="json",
+            mime_type="application/json",
+            file_path=json_path,
+            run_id=run_id,
+        )
+
+        metrics = {
+            "total": report["total"],
+            "passed": report["passed"],
+            "failed": report["failed"],
+            "errors": report["errors"],
+            "skipped": report["skipped"],
+            "exit_code": report["exit_code"],
+            "duration_sec": report["duration_sec"],
+            "all_passed": report["all_passed"],
+        }
+        summary_without_huge_log = {k: v for k, v in report.items() if k != "stdout_log"}
+        update_run(
+            run_id,
+            {
+                "metrics": metrics,
+                "summary": summary_without_huge_log,
+                "logs_text": report.get("stdout_log", ""),
+            },
+        )
+        update_job(
+            job_id,
+            {
+                "completed_units": report["total"],
+                "total_units": report["total"],
+                "progress_ratio": 1.0,
+            },
+        )
+
+    def _run_snr_sweep_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        _, cfg_obj, _, _ = validate_and_derive_config(req.get("config", {}))
+        assert cfg_obj is not None
+        snr_list = req.get("snr_list") or cfg_obj.snr_db_range
+        modulations = req.get("modulations") or cfg_obj.modulations
+        channel_type = req.get("channel_type") or cfg_obj.channel_types[0]
+        num_frames = int(req.get("num_frames_per_point", 20))
+
+        total_units = len(snr_list) * len(modulations) * num_frames
+        update_job(
+            job_id,
+            {
+                "current_step": f"Bắt đầu quét {len(snr_list)} mức SNR × {len(modulations)} điều chế × {num_frames} khung...",
+                "completed_units": 0,
+                "total_units": total_units,
+                "progress_ratio": 0.0,
+            },
+        )
+
+        def on_progress(done: int, total: int, step_msg: str) -> bool:
+            if self.is_cancel_requested(job_id):
+                return False
+            update_job(
+                job_id,
+                {
+                    "current_step": step_msg,
+                    "completed_units": done,
+                    "total_units": total,
+                    "progress_ratio": round(done / total, 4) if total > 0 else 0.0,
+                },
+            )
+            return True
+
+        sweep_res = execute_snr_sweep(
+            config=cfg_obj,
+            snr_list=snr_list,
+            modulations=modulations,
+            channel_type=channel_type,
+            num_frames_per_point=num_frames,
+            progress_callback=on_progress,
+        )
+
+        write_snr_sweep_artifacts(run_id, sweep_res, cfg_obj.to_dict())
+
+        rows = sweep_res.get("table_rows", [])
+        metrics = {
+            "total_frames_simulated": sweep_res["total_frames_simulated"],
+            "num_frames_per_point": num_frames,
+            "mean_ber_c": float(sum(r["ber_c"] for r in rows) / len(rows)) if rows else 0.0,
+            "mean_evm_b": float(sum(r["evm_b_mean"] for r in rows) / len(rows)) if rows else 0.0,
+            "mean_evm_c": float(sum(r["evm_c_mean"] for r in rows) / len(rows)) if rows else 0.0,
+            "mean_channel_nmse": float(sum(r["channel_nmse_mean"] for r in rows) / len(rows)) if rows else 0.0,
+        }
+        log_lines = [
+            f"Hoàn tất quét SNR trên kênh {channel_type.upper()} ({num_frames} khung/điểm, tổng {sweep_res['total_frames_simulated']} khung):",
+        ]
+        for r in rows:
+            log_lines.append(
+                f"  SNR={r['snr_nominal_db']:5.1f} dB | {r['modulation']:6s} | "
+                f"BER_C={r['ber_c']:.5f} ({r['total_bit_errors']}/{r['total_bits_compared']} bit) | "
+                f"EVM_B={r['evm_b_mean']:.4f} | EVM_C={r['evm_c_mean']:.4f} | NMSE={r['channel_nmse_mean']:.4e}"
+            )
+        update_run(
+            run_id,
+            {
+                "metrics": metrics,
+                "summary": sweep_res,
+                "logs_text": "\n".join(log_lines),
+            },
+        )
+        update_job(
+            job_id,
+            {
+                "completed_units": total_units,
+                "total_units": total_units,
+                "progress_ratio": 1.0,
+            },
+        )
+
+    def _run_dataset_generate_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        _, cfg_obj, _, _ = validate_and_derive_config(req.get("config", {}))
+        assert cfg_obj is not None
+        dataset_name = req.get("dataset_name", "ofdm_dataset")
+        num_frames = int(req.get("num_frames_per_condition", 10))
+        snr_mode = req.get("snr_mode", "demo")
+        custom_snrs = req.get("custom_snr_list")
+        ch_types = req.get("channel_types") or cfg_obj.channel_types
+
+        snr_list = resolve_effective_snr_list(cfg_obj, snr_mode=snr_mode, custom_snr_list=custom_snrs)
+        total_samples = len(cfg_obj.modulations) * len(ch_types) * len(snr_list) * num_frames
+
+        update_job(
+            job_id,
+            {
+                "current_step": f"Đang sinh dataset '{dataset_name}' ({total_samples} khung)...",
+                "completed_units": 0,
+                "total_units": total_samples,
+                "progress_ratio": 0.0,
+            },
+        )
+
+        def on_ds_progress(done: int, total: int) -> bool:
+            if self.is_cancel_requested(job_id):
+                return False
+            if done % 10 == 0 or done == total:
+                update_job(
+                    job_id,
+                    {
+                        "current_step": f"Đang sinh dữ liệu khung {done}/{total}...",
+                        "completed_units": done,
+                        "total_units": total,
+                        "progress_ratio": round(done / total, 4) if total > 0 else 0.0,
+                    },
+                )
+            return True
+
+        ds_record = generate_and_register_dataset(
+            config=cfg_obj,
+            dataset_name=dataset_name,
+            num_frames_per_condition=num_frames,
+            snr_mode=snr_mode,
+            custom_snr_list=custom_snrs,
+            channel_types=ch_types,
+            run_id=run_id,
+            progress_callback=on_ds_progress,
+        )
+
+        summary = ds_record.get("summary", {})
+        metrics = {
+            "total_samples": ds_record["total_samples"],
+            "window_length": ds_record["window_length"],
+            "file_size_bytes": ds_record["file_size_bytes"],
+            "mean_ber_c": summary.get("mean_ber_c"),
+            "mean_channel_nmse": summary.get("mean_channel_nmse"),
+            "train_samples": summary.get("split_counts", {}).get("train", 0),
+            "val_samples": summary.get("split_counts", {}).get("val", 0),
+            "test_samples": summary.get("split_counts", {}).get("test", 0),
+        }
+        update_run(
+            run_id,
+            {
+                "dataset_id": ds_record["dataset_id"],
+                "dataset_fingerprint": ds_record["fingerprint"],
+                "effective_snr_list": snr_list,
+                "metrics": metrics,
+                "summary": ds_record,
+                "logs_text": (
+                    f"Đã sinh và xác thực thành công dataset '{ds_record['name']}' "
+                    f"(ID: {ds_record['dataset_id']}, Fingerprint: {ds_record['fingerprint']}, "
+                    f"Tổng mẫu N={ds_record['total_samples']})."
+                ),
+            },
+        )
+        update_job(
+            job_id,
+            {
+                "completed_units": total_samples,
+                "total_units": total_samples,
+                "progress_ratio": 1.0,
+            },
+        )
+
+    def _run_dataset_validate_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        npz_path = req.get("npz_path", "")
+        name_override = req.get("dataset_name")
+        update_job(
+            job_id,
+            {
+                "current_step": f"Đang kiểm tra toàn vẹn dataset tại '{npz_path}'...",
+                "completed_units": None,
+                "total_units": None,
+                "progress_ratio": None,
+            },
+        )
+        ds_rec = validate_and_import_dataset_from_path(npz_path, name_override=name_override, run_id=run_id)
+        update_run(
+            run_id,
+            {
+                "dataset_id": ds_rec["dataset_id"],
+                "dataset_fingerprint": ds_rec["fingerprint"],
+                "metrics": {
+                    "total_samples": ds_rec["total_samples"],
+                    "window_length": ds_rec["window_length"],
+                    "valid": True,
+                },
+                "summary": ds_rec,
+                "logs_text": f"Dataset '{ds_rec['name']}' hợp lệ 100% theo hợp đồng dữ liệu.",
+            },
+        )
+
+    def _run_cnn_train_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        from Web.backend.adapters.cnn_adapter import PyTorchTrainerAdapter
+        from Web.backend.adapters.cnn_contract import DatasetManifest, TrainConfig as WebTrainConfig
+        from Web.backend.repositories.db import get_dataset_record, register_artifact
+        from Web.backend.services.dataset_service import discover_repo_datasets
+        from Web.backend.paths import REPO_ROOT
+
+        dataset_id = req.get("dataset_id")
+        npz_path = req.get("data_path")
+        if not npz_path and dataset_id:
+            ds_rec = get_dataset_record(dataset_id)
+            if ds_rec:
+                npz_path = ds_rec["npz_path"]
+            else:
+                raise ValueError(f"Dataset ID không tồn tại: {dataset_id}")
+
+        if not npz_path:
+            all_ds = discover_repo_datasets()
+            if len(all_ds) == 1:
+                npz_path = all_ds[0]["npz_path"]
+                dataset_id = all_ds[0]["dataset_id"]
+            elif all_ds:
+                raise ValueError("Có nhiều bộ dữ liệu. Hãy chọn dataset_id cụ thể để huấn luyện CNN.")
+            else:
+                raise FileNotFoundError("Không tìm thấy bộ dữ liệu .npz nào để huấn luyện CNN.")
+        npz_path = resolve_project_path(npz_path)
+
+        raw_branches = req.get("branches")
+        if not raw_branches:
+            b_single = req.get("branch", "ALL")
+            branches = ["A", "B", "C"] if b_single == "ALL" else [b_single]
+        elif "ALL" in raw_branches:
+            branches = ["A", "B", "C"]
+        else:
+            branches = list(raw_branches)
+
+        epochs = int(req.get("epochs", 30))
+        batch_size = int(req.get("batch_size", 64))
+        lr = float(req.get("learning_rate", 0.001))
+        weight_decay = float(req.get("weight_decay", 0.0))
+        optimizer = str(req.get("optimizer", "adam"))
+        device = str(req.get("device", "auto"))
+        seed = int(req.get("seed", 2026))
+        patience = int(req.get("patience", req.get("early_stopping_patience", 8)))
+
+        train_cfg = WebTrainConfig(
+            branch=branches[0] if len(branches) == 1 else "ALL",
+            dataset_id=dataset_id or "",
+            optimizer=optimizer,
+            checkpoint_metric=str(req.get("checkpoint_metric", "val_loss")),
+            learning_rate=lr,
+            weight_decay=weight_decay,
+            batch_size=batch_size,
+            epochs=epochs,
+            seed=seed,
+            device=device,
+            early_stopping_patience=patience,
+        )
+
+        dummy_manifest = DatasetManifest(
+            dataset_id=dataset_id or "dataset",
+            fingerprint="",
+            schema_version="1.0.0",
+            modulations=["QPSK", "16QAM", "64QAM"],
+            label_mapping={"QPSK": 0, "16QAM": 1, "64QAM": 2},
+        )
+
+        out_dir = get_cnn_runs_dir() / run_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        total_steps = len(branches) * epochs
+
+        def on_progress(info: Dict[str, Any]) -> bool:
+            if self.is_cancel_requested(job_id):
+                return False
+            br = info.get("branch", "")
+            ep = info.get("epoch", 1)
+            b_idx = branches.index(br) if br in branches else 0
+            completed = b_idx * epochs + ep
+            ratio = round(completed / max(1, total_steps), 4)
+            tr_l = info.get("train_loss", 0.0)
+            val_a = info.get("val_acc", 0.0) * 100.0
+            update_job(
+                job_id,
+                {
+                    "current_step": f"Nhánh {br} | Vòng lặp {ep}/{epochs} - Train Loss: {tr_l:.4f}, Val Acc: {val_a:.1f}%",
+                    "completed_units": completed,
+                    "total_units": total_steps,
+                    "progress_ratio": ratio,
+                },
+            )
+            return True
+
+        update_job(
+            job_id,
+            {
+                "current_step": f"Đang khởi động huấn luyện CNN trên các nhánh {branches}...",
+                "completed_units": 0,
+                "total_units": total_steps,
+                "progress_ratio": 0.0,
+            },
+        )
+
+        adapter = PyTorchTrainerAdapter()
+        train_res = adapter.train(
+            dataset_manifest=dummy_manifest,
+            train_config=train_cfg,
+            epoch_callback=on_progress,
+            output_dir=out_dir,
+            branches_override=branches,
+            data_path=npz_path,
+        )
+
+        metrics_summary: Dict[str, Any] = {}
+        for f in out_dir.rglob("*"):
+            if f.is_file() and not f.name.endswith(".pyc"):
+                art_id = f"art_cnn_{uuid.uuid4().hex[:10]}"
+                mime = (
+                    "application/json"
+                    if f.suffix == ".json"
+                    else ("image/png" if f.suffix == ".png" else ("text/csv" if f.suffix == ".csv" else "application/octet-stream"))
+                )
+                kind = (
+                    "checkpoint"
+                    if f.suffix == ".pt"
+                    else ("figure" if f.suffix == ".png" else ("metrics" if f.suffix == ".json" else "data"))
+                )
+                register_artifact(
+                    artifact_id=art_id,
+                    name=f.name,
+                    kind=kind,
+                    mime_type=mime,
+                    file_path=f,
+                    run_id=run_id,
+                )
+
+        if train_res.get("status") == "cancelled":
+            raise RuntimeError("Đã hủy huấn luyện CNN theo yêu cầu.")
+
+        eval_info = train_res.get("evaluation", {})
+        eval_results = eval_info.get("results", {})
+        for k_br, val_br in eval_results.items():
+            metrics_summary[f"test_accuracy_{val_br.get('branch')}"] = val_br.get("overall_accuracy")
+            metrics_summary[f"macro_f1_{val_br.get('branch')}"] = val_br.get("macro_f1")
+
+        update_run(
+            run_id,
+            {
+                "dataset_id": dataset_id,
+                "branch": ", ".join(branches),
+                "metrics": metrics_summary,
+                "summary": {
+                    "branches": branches,
+                    "seed": seed,
+                    "epochs": epochs,
+                    "dataset_id": dataset_id,
+                    "output_dir": stored_project_path(out_dir),
+                    "evaluated_split": train_res.get("evaluated_split", "test"),
+                },
+                "logs_text": f"Huấn luyện thành công các nhánh {branches} ({epochs} epochs, seed {seed}).",
+            },
+        )
+        update_job(
+            job_id,
+            {
+                "completed_units": total_steps,
+                "total_units": total_steps,
+                "progress_ratio": 1.0,
+                "current_step": "Hoàn tất huấn luyện và đánh giá CNN.",
+            },
+        )
+
+    def _run_cnn_evaluate_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        from Cnn.evaluate import evaluate_run_directory
+        from Web.backend.services.cnn_service import find_cnn_run_dir
+        from Web.backend.repositories.db import get_dataset_record, register_artifact
+        from Web.backend.paths import REPO_ROOT
+
+        target_run_id = req.get("target_run_id") or req.get("run_id")
+        r_dir = find_cnn_run_dir(target_run_id) if target_run_id else None
+        if not r_dir:
+            raise FileNotFoundError(f"Không tìm thấy thư mục lưu trữ cho lượt chạy '{target_run_id}'.")
+
+        split = req.get("split", "test")
+        dataset_id = req.get("dataset_id")
+        npz_path = req.get("data_path")
+        if not npz_path and dataset_id:
+            ds_rec = get_dataset_record(dataset_id)
+            if ds_rec:
+                npz_path = ds_rec["npz_path"]
+            else:
+                raise ValueError(f"Dataset ID không tồn tại: {dataset_id}")
+
+        if not npz_path:
+            dm_path = r_dir / "dataset_manifest.json"
+            if dm_path.is_file():
+                with open(dm_path, "r", encoding="utf-8") as f:
+                    dm = json.load(f)
+                    npz_path = dm.get("data_path")
+
+        if not npz_path:
+            raise ValueError("Lượt chạy chưa ghi dataset. Hãy chọn dataset_id hoặc data_path để đánh giá.")
+        npz_path = resolve_project_path(npz_path)
+
+        if not npz_path.is_file():
+            raise FileNotFoundError(f"Không tìm thấy tệp dataset .npz để đánh giá: {npz_path}")
+
+        update_job(
+            job_id,
+            {
+                "current_step": f"Đang đánh giá mô hình trên tập '{split}'...",
+                "completed_units": 0,
+                "total_units": 1,
+                "progress_ratio": 0.0,
+            },
+        )
+
+        res = evaluate_run_directory(
+            run_dir=r_dir,
+            data_path=npz_path,
+            split=split,
+            device="auto",
+        )
+
+        for f in r_dir.rglob(f"*_{split}.*"):
+            if f.is_file():
+                art_id = f"art_eval_{uuid.uuid4().hex[:10]}"
+                mime = "application/json" if f.suffix == ".json" else ("image/png" if f.suffix == ".png" else "text/csv")
+                register_artifact(
+                    artifact_id=art_id,
+                    name=f.name,
+                    kind="evaluation",
+                    mime_type=mime,
+                    file_path=f,
+                    run_id=run_id,
+                )
+
+        update_run(
+            run_id,
+            {
+                "metrics": res.get("results", {}),
+                "summary": {"target_run_id": target_run_id, "split": split},
+                "logs_text": f"Đánh giá thành công lượt chạy '{target_run_id}' trên tập {split}.",
+            },
+        )
+        update_job(
+            job_id,
+            {
+                "completed_units": 1,
+                "total_units": 1,
+                "progress_ratio": 1.0,
+                "current_step": f"Hoàn tất đánh giá trên tập {split}.",
+            },
+        )
+
+
+# Singleton manager instance
+job_manager = JobManager(max_workers=1)

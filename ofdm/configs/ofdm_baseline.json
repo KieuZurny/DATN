@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Baseline simplified OFDM configuration for modulation recognition",
+  "modulations": ["QPSK", "16QAM", "64QAM"],
+  "nfft": 64, 
+  "cp_length": 16,
+  "num_payload_symbols": 2,
+  "preamble_type": "bpsk_fixed",
+  "preamble_seed": 42,
+  "fft_norm": "ortho",
+  "channel_types": ["awgn", "rayleigh"],
+  "num_taps": 8,
+  "pdp": "uniform",
+  "snr_db_range": [-10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
+  "demo_snr_db": [0.0, 10.0, 20.0],
+  "zf_epsilon": 1e-6,
+  "norm_epsilon": 1e-12,
+  "seed": 2026,
+  "split_ratios": {
+    "train": 0.70,
+    "val": 0.15,
+    "test": 0.15
+  },
+  "allow_isi": false,
+  "payload_window_length": 128
+}
+

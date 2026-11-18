@@ -1,0 +1,43 @@
+{
+  "folders": [
+    { "name": "01 - OFDM", "path": "ofdm" },
+    { "name": "02 - CNN", "path": "Cnn" },
+    { "name": "03 - Web", "path": "Web" },
+    { "name": "04 - Kiem thu OFDM", "path": "Test" },
+    { "name": "05 - Datasets", "path": "data" },
+    { "name": "06 - Results", "path": "outputs" },
+    { "name": "07 - Documentation", "path": "docs" },
+    { "name": "08 - References", "path": "references" },
+    { "name": "09 - Project Root", "path": "." }
+  ],
+  "settings": {
+    "explorer.compactFolders": false,
+    "explorer.sortOrder": "default",
+    "explorer.excludeGitIgnore": false,
+    "files.exclude": {
+      "**/.venv": true,
+      "**/node_modules": true,
+      "**/__pycache__": true,
+      "**/.pytest_cache": true,
+      "**/.tmp": true,
+      "**/dist": true,
+      "**/*.tsbuildinfo": true
+    },
+    "search.exclude": {
+      "**/.venv": true,
+      "**/node_modules": true,
+      "**/__pycache__": true,
+      "**/.pytest_cache": true,
+      "**/.tmp": true,
+      "**/dist": true
+    },
+    "terminal.integrated.cwd": "${workspaceFolder:09 - Project Root}",
+    "python.defaultInterpreterPath": "${workspaceFolder:09 - Project Root}/.venv/Scripts/python.exe",
+    "python.analysis.extraPaths": [
+      "${workspaceFolder:09 - Project Root}"
+    ],
+    "python.autoComplete.extraPaths": [
+      "${workspaceFolder:09 - Project Root}"
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+# Runtime runs, SQLite database, logs, and generated artifacts
+runs/
+*.db
+*.db-journal
+*.db-wal
+
+# Node / Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.tmp/
+.venv/
+venv/

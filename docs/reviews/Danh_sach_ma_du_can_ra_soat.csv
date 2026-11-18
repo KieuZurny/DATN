@@ -1,0 +1,53 @@
+﻿language,file,line,item,status
+Python,src/ofdm/config.py,15,typing.Sequence,AST candidate; review before removal
+Python,src/ofdm/modulation.py,34,typing.Tuple,AST candidate; review before removal
+Python,src/ofdm/receiver.py,19,typing.Dict,AST candidate; review before removal
+Python,src/ofdm/receiver.py,21,ofdm.modulation.calculate_ber,AST candidate; review before removal
+Python,src/ofdm/receiver.py,21,ofdm.modulation.calculate_evm,AST candidate; review before removal
+Python,src/ofdm/receiver.py,21,ofdm.modulation.demodulate_symbols,AST candidate; review before removal
+Python,src/ofdm/__main__.py,18,sys,AST candidate; review before removal
+Python,Test/test_ofdm_chain.py,22,ofdm.receiver.process_rx_frame,AST candidate; review before removal
+Python,Test/test_ofdm_estimation.py,12,pytest,AST candidate; review before removal
+Python,Test/test_ofdm_estimation.py,14,ofdm.config.OFDMConfig,AST candidate; review before removal
+Python,Test/test_ofdm_estimation.py,18,ofdm.receiver.equalize_zf,AST candidate; review before removal
+Python,Test/test_ofdm_modulation.py,14,ofdm.modulation.BITS_PER_SYMBOL,AST candidate; review before removal
+Python,Test/test_ofdm_modulation.py,14,ofdm.modulation.SCALE_FACTORS,AST candidate; review before removal
+Python,Cnn/config.py,17,typing.Sequence,AST candidate; review before removal
+Python,Cnn/data.py,17,json,AST candidate; review before removal
+Python,Cnn/data.py,25,ofdm.dataset.validate_dataset_bundle,AST candidate; review before removal
+Python,Cnn/plots.py,19,typing.Sequence,AST candidate; review before removal
+Python,Cnn/train.py,25,typing.Sequence,AST candidate; review before removal
+Python,Cnn/tests/test_cnn_evaluate.py,5,pathlib.Path,AST candidate; review before removal
+Python,Cnn/tests/test_cnn_model.py,10,copy,AST candidate; review before removal
+Python,Cnn/tests/test_cnn_training.py,18,Cnn.data.create_dataloader,AST candidate; review before removal
+Python,Cnn/tests/test_cnn_training.py,20,Cnn.train.resolve_device,AST candidate; review before removal
+Python,Cnn/tests/test_cnn_training.py,20,Cnn.train.train_one_epoch,AST candidate; review before removal
+Python,Web/backend/main.py,8,pathlib.Path,AST candidate; review before removal
+Python,Web/backend/adapters/cnn_adapter.py,27,Cnn.evaluate.load_model_checkpoint,AST candidate; review before removal
+Python,Web/backend/adapters/ofdm_adapter.py,11,pathlib.Path,AST candidate; review before removal
+Python,Web/backend/adapters/ofdm_adapter.py,19,ofdm.modulation.BITS_PER_SYMBOL,AST candidate; review before removal
+Python,Web/backend/adapters/ofdm_adapter.py,24,ofdm.dataset.generate_dataset,AST candidate; review before removal
+Python,Web/backend/adapters/ofdm_adapter.py,24,ofdm.dataset.load_dataset,AST candidate; review before removal
+Python,Web/backend/adapters/ofdm_adapter.py,24,ofdm.dataset.partition_frame_splits,AST candidate; review before removal
+Python,Web/backend/adapters/ofdm_adapter.py,24,ofdm.dataset.validate_dataset_bundle,AST candidate; review before removal
+Python,Web/backend/api/routes.py,19,Web.backend.adapters.ofdm_adapter.compute_derived_parameters,AST candidate; review before removal
+Python,Web/backend/api/routes.py,59,ofdm.config.OFDMConfig,AST candidate; review before removal
+Python,Web/backend/services/cnn_service.py,23,Cnn.model.CNN1D,AST candidate; review before removal
+Python,Web/backend/services/cnn_service.py,25,ofdm.dataset.normalize_window_rms,AST candidate; review before removal
+Python,Web/backend/services/cnn_service.py,26,ofdm.modulation.calculate_evm,AST candidate; review before removal
+Python,Web/backend/services/cnn_service.py,26,ofdm.modulation.get_constellation,AST candidate; review before removal
+Python,Web/backend/services/cnn_service.py,32,ofdm.receiver.compute_channel_nmse,AST candidate; review before removal
+Python,Web/backend/services/dataset_service.py,8,json,AST candidate; review before removal
+Python,Web/backend/services/dataset_service.py,11,typing.Tuple,AST candidate; review before removal
+Python,Web/backend/services/pytest_service.py,20,Web.backend.paths.TEST_DIR,AST candidate; review before removal
+Python,Web/backend/services/run_service.py,9,io,AST candidate; review before removal
+Python,Web/backend/services/run_service.py,10,json,AST candidate; review before removal
+Python,Web/backend/services/run_service.py,12,pathlib.Path,AST candidate; review before removal
+Python,Web/backend/services/run_service.py,13,typing.Optional,AST candidate; review before removal
+Python,Web/backend/services/run_service.py,14,uuid,AST candidate; review before removal
+Python,Web/backend/workers/job_manager.py,17,typing.Optional,AST candidate; review before removal
+TypeScript,Web/frontend/src/components/ErrorBoundary.tsx,1,'React' is declared but its value is never read.,Compiler unused diagnostic
+TypeScript,Web/frontend/src/pages/CnnPage.tsx,88,'setCompareSeed' is declared but its value is never read.,Compiler unused diagnostic
+TypeScript,Web/frontend/src/pages/CnnPage.tsx,89,'setCompareBranch' is declared but its value is never read.,Compiler unused diagnostic
+TypeScript,Web/frontend/src/pages/OfdmLabPage.tsx,1501,'sym' is declared but its value is never read.,Compiler unused diagnostic
+TypeScript,Web/frontend/src/utils/labels.ts,7,'OFDMConfigData' is declared but never used.,Compiler unused diagnostic

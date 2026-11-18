@@ -1,0 +1,13 @@
+# Reinstallable dependencies and caches
+.venv/
+**/node_modules/
+**/__pycache__/
+**/.pytest_cache/
+*.py[cod]
+*.tsbuildinfo
+Web/frontend/dist/
+.tmp/
+
+# Generated experimental outputs still need a separate backup.
+# Keep outputs/ when copying to Drive; this rule only affects Git tracking.
+outputs/

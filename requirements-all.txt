@@ -1,0 +1,4 @@
+# Install the complete local OFDM + CNN + Web application.
+-r requirements-ofdm.txt
+-r Cnn/requirements.txt
+-r Web/backend/requirements-web.txt
