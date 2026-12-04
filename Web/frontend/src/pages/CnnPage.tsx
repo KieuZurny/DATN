@@ -18,6 +18,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { CollapsibleSection } from '../components/CollapsibleSection';
 import { PlotView } from '../components/PlotView';
+import { CnnFlowView } from '../components/CnnFlowView';
 import type {
   CNNReadinessStatus,
   CNNReceiverCompareRequest,
@@ -35,7 +36,7 @@ interface CnnPageProps {
 
 export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) => {
   // Navigation tabs for the 3 main areas
-  const [activeArea, setActiveArea] = useState<'dataset' | 'train' | 'compare'>('train');
+  const [activeArea, setActiveArea] = useState<'dataset' | 'train' | 'compare' | 'flow'>('train');
 
   // General & Dataset State
   const [readiness, setReadiness] = useState<CNNReadinessStatus | null>(initialReadiness);
@@ -98,9 +99,9 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
     setCompareResult(null);
   };
 
-  const renderSeedSelector = () => runDetail && (
-    <div className="form-group">
-      <label className="form-label">Seed của checkpoint</label>
+  const renderSeedSelector = (compact = false) => runDetail && (
+    <div className="form-group" style={compact ? { marginBottom: 0, flex: 1 } : undefined}>
+      <label className="form-label">Seed</label>
       <select className="form-select" value={selectedRunSeed ?? runDetail.training_seed ?? ''}
         onChange={(event) => { setSelectedRunSeed(Number(event.target.value)); setCompareResult(null); }}>
         {runDetail.available_seeds.map((seed) => <option key={seed} value={seed}>{seed}</option>)}
@@ -483,219 +484,196 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
     return traces;
   }, [runDetail, snrFilterChannel]);
 
+  const checklist = readiness?.checklist || [];
+  const checklistReadyCount = checklist.filter((item) => item.ready).length;
+
   return (
     <div>
-      {/* 3 Main Functional Navigation Tabs */}
+      {/* Navigation Tabs */}
       <div className="sub-tabs" style={{ marginBottom: 16 }}>
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'dataset' ? 'active' : ''}`}
           onClick={() => setActiveArea('dataset')}
         >
-          Khu vực 1: Tập dữ liệu .npz & Bảng phân tách Split
+          Khu vực 1: Dữ liệu & Split
         </button>
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'train' ? 'active' : ''}`}
           onClick={() => setActiveArea('train')}
         >
-          Khu vực 2: Huấn luyện & Đánh giá CNN (Nhánh A / B / C)
+          Khu vực 2: Huấn luyện & Đánh giá
         </button>
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'compare' ? 'active' : ''}`}
           onClick={() => setActiveArea('compare')}
         >
-          Khu vực 3: Đối chiếu Hai Luồng Thu (Blind Receiver Demo)
+          Khu vực 3: So sánh bộ thu
+        </button>
+        <button
+          type="button"
+          className={`sub-tab-btn ${activeArea === 'flow' ? 'active' : ''}`}
+          onClick={() => setActiveArea('flow')}
+        >
+          Trực quan CNN
         </button>
       </div>
+      {activeArea === 'flow' && <CnnFlowView datasets={datasets} runs={cnnRuns} />}
 
       {/* ========================================================================= */}
-      {/* KHU VỰC 1: TẬP DỮ LIỆU .NPZ & KIỂM TRA PHÂN TÁCH TRAIN / VAL / TEST        */}
+      {/* KHU VỰC 1: DỮ LIỆU & PHÂN TÁCH SPLIT                                      */}
       {/* ========================================================================= */}
       {activeArea === 'dataset' && (
-        <div>
-          <div className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">Khu vực 1: Tập dữ liệu .npz & Phân tách Train / Val / Test</h2>
-                <p className="card-subtitle">
-                  Kiểm tra tính toàn vẹn của tensor 3 nhánh A / B / C, kích thước cửa sổ phân loại và tỷ lệ chia tập độc lập
-                </p>
-              </div>
-              <span
-                className={`status-badge ${
-                  splitCounts.test > 0 ? 'status-pass' : 'status-warn'
-                }`}
-              >
-                {splitCounts.test > 0 ? 'Đầy đủ 3 tập dữ liệu' : 'Thiếu tập Test độc lập'}
+        <div className="card">
+          <div className="card-header">
+            <h2 className="card-title">Tập dữ liệu & Phân tách Train / Val / Test</h2>
+            <span className={`status-badge ${splitCounts.test > 0 ? 'status-pass' : 'status-warn'}`}>
+              {splitCounts.test > 0 ? 'Đủ 3 tập' : 'Thiếu tập Test'}
+            </span>
+          </div>
+
+          <div className="form-group" style={{ maxWidth: 460, marginBottom: 14 }}>
+            <label className="form-label">Bộ dữ liệu (.npz)</label>
+            <select
+              className="form-select"
+              value={selectedDatasetId}
+              title={selectedDataset?.npz_path || ''}
+              onChange={(e) => setSelectedDatasetId(e.target.value)}
+            >
+              <option value="">-- Chọn bộ dữ liệu --</option>
+              {datasets.map((ds) => (
+                <option key={ds.dataset_id} value={ds.dataset_id}>
+                  {ds.name} ({ds.total_samples?.toLocaleString('vi-VN')} khung)
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {splitCounts.test === 0 && (
+            <div className="banner banner-warn">
+              <span>
+                Bộ <code className="mono">{selectedDataset?.name}</code> chưa có mẫu Test (0 khung). Hãy chọn bộ dữ liệu khác hoặc sinh mới ở tab <strong>Dữ liệu</strong> để đánh giá tổng quát hóa.
               </span>
             </div>
+          )}
 
-            <div className="grid-2" style={{ alignItems: 'center', marginBottom: 16 }}>
-              <div className="form-group" style={{ marginBottom: 0 }}>
-                <label className="form-label">Chọn bộ dữ liệu .npz cần kiểm tra</label>
-                <select
-                  className="form-select"
-                  value={selectedDatasetId}
-                  onChange={(e) => setSelectedDatasetId(e.target.value)}
-                >
-                  <option value="">-- Chọn bộ dữ liệu --</option>
-                  {datasets.map((ds) => (
-                    <option key={ds.dataset_id} value={ds.dataset_id}>
-                      {ds.name} ({ds.total_samples?.toLocaleString('vi-VN')} khung)
-                    </option>
-                  ))}
-                </select>
-              </div>
+          {/* Compact Split Table */}
+          <div className="table-wrap" style={{ marginBottom: 14 }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Tập</th>
+                  <th>Số khung</th>
+                  <th>Tỷ lệ</th>
+                  <th>Trạng thái</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style={{ fontWeight: 700, color: '#1e40af' }}>Train</td>
+                  <td className="mono" style={{ fontWeight: 700 }}>{splitCounts.train.toLocaleString('vi-VN')}</td>
+                  <td className="mono">
+                    {totalSplitSamples > 0 ? `${((splitCounts.train / totalSplitSamples) * 100).toFixed(1)}%` : '0%'}
+                  </td>
+                  <td>
+                    <span className={`status-badge ${splitCounts.train > 0 ? 'status-pass' : 'status-fail'}`}>
+                      {splitCounts.train > 0 ? 'Đạt' : 'Thiếu'}
+                    </span>
+                  </td>
+                </tr>
+                <tr>
+                  <td style={{ fontWeight: 700, color: '#059669' }}>Validation</td>
+                  <td className="mono" style={{ fontWeight: 700 }}>{splitCounts.val.toLocaleString('vi-VN')}</td>
+                  <td className="mono">
+                    {totalSplitSamples > 0 ? `${((splitCounts.val / totalSplitSamples) * 100).toFixed(1)}%` : '0%'}
+                  </td>
+                  <td>
+                    <span className={`status-badge ${splitCounts.val > 0 ? 'status-pass' : 'status-fail'}`}>
+                      {splitCounts.val > 0 ? 'Đạt' : 'Thiếu'}
+                    </span>
+                  </td>
+                </tr>
+                <tr>
+                  <td style={{ fontWeight: 700, color: '#7c3aed' }}>Test</td>
+                  <td className="mono" style={{ fontWeight: 700 }}>{splitCounts.test.toLocaleString('vi-VN')}</td>
+                  <td className="mono">
+                    {totalSplitSamples > 0 ? `${((splitCounts.test / totalSplitSamples) * 100).toFixed(1)}%` : '0%'}
+                  </td>
+                  <td>
+                    <span className={`status-badge ${splitCounts.test > 0 ? 'status-pass' : 'status-warn'}`}>
+                      {splitCounts.test > 0 ? 'Đạt' : '0 mẫu'}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
-              {selectedDataset && (
-                <div style={{ fontSize: 13, color: '#475569', background: '#f8fafc', padding: '8px 12px', borderRadius: 6, border: '1px solid #e2e8f0' }}>
-                  <strong>Đường dẫn lưu trữ:</strong> <span className="mono">{selectedDataset.npz_path}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Split Breakdown Warning / Guidance */}
-            {splitCounts.test === 0 && (
-              <div className="banner banner-warn">
-                <div>
-                  <strong>Cảnh báo phân tách tập Test:</strong> Bộ dữ liệu đang chọn (<code className="mono">{selectedDataset?.name}</code>) có 0 mẫu thuộc tập Test. Bạn vẫn có thể huấn luyện và đánh giá trên tập Validation, nhưng để nghiệm thu đánh giá tổng quát hóa chính thức, vui lòng chọn bộ dữ liệu <code className="mono">cnn_smoke</code> hoặc tạo bộ dữ liệu mới từ tab <strong>Dữ liệu</strong> có phân chia tập Test.
-                </div>
-              </div>
-            )}
-
-            {/* Table of Train / Validation / Test Splits */}
-            <div className="table-wrap" style={{ marginBottom: 16 }}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Tập dữ liệu</th>
-                    <th>Mã split</th>
-                    <th>Vai trò khoa học trong mô hình CNN</th>
-                    <th>Số khung</th>
-                    <th>Tỷ lệ (%)</th>
-                    <th>Trạng thái sẵn sàng</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td style={{ fontWeight: 700, color: '#1e40af' }}>Tập Huấn luyện (Train)</td>
-                    <td><span className="mono">0</span></td>
-                    <td>Dùng để lan truyền xuôi, tính hàm mất mát Cross-Entropy, lan truyền ngược (Backpropagation) và cập nhật trọng số mạng.</td>
-                    <td className="mono" style={{ fontWeight: 700 }}>{splitCounts.train.toLocaleString('vi-VN')}</td>
-                    <td className="mono">
-                      {totalSplitSamples > 0
-                        ? `${((splitCounts.train / totalSplitSamples) * 100).toFixed(1)}%`
-                        : '0%'}
-                    </td>
-                    <td>
-                      <span className={`status-badge ${splitCounts.train > 0 ? 'status-pass' : 'status-fail'}`}>
-                        {splitCounts.train > 0 ? 'Đầy đủ' : 'Thiếu dữ liệu'}
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td style={{ fontWeight: 700, color: '#059669' }}>Tập Kiểm định (Validation)</td>
-                    <td><span className="mono">1</span></td>
-                    <td>Đánh giá sau mỗi epoch; dùng để chọn mô hình tối ưu lưu vào <span className="mono">best.pt</span> và kích hoạt cơ chế Dừng sớm (Early Stopping).</td>
-                    <td className="mono" style={{ fontWeight: 700 }}>{splitCounts.val.toLocaleString('vi-VN')}</td>
-                    <td className="mono">
-                      {totalSplitSamples > 0
-                        ? `${((splitCounts.val / totalSplitSamples) * 100).toFixed(1)}%`
-                        : '0%'}
-                    </td>
-                    <td>
-                      <span className={`status-badge ${splitCounts.val > 0 ? 'status-pass' : 'status-fail'}`}>
-                        {splitCounts.val > 0 ? 'Đầy đủ' : 'Thiếu dữ liệu'}
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td style={{ fontWeight: 700, color: '#7c3aed' }}>Tập Kiểm thử (Test)</td>
-                    <td><span className="mono">2</span></td>
-                    <td>Giữ kín hoàn toàn trong quá trình học. Chỉ dùng để đánh giá độ chính xác tổng quát hóa và ma trận nhầm lẫn cuối cùng.</td>
-                    <td className="mono" style={{ fontWeight: 700 }}>{splitCounts.test.toLocaleString('vi-VN')}</td>
-                    <td className="mono">
-                      {totalSplitSamples > 0
-                        ? `${((splitCounts.test / totalSplitSamples) * 100).toFixed(1)}%`
-                        : '0%'}
-                    </td>
-                    <td>
-                      <span className={`status-badge ${splitCounts.test > 0 ? 'status-pass' : 'status-warn'}`}>
-                        {splitCounts.test > 0 ? 'Đầy đủ' : '0 mẫu (Cần bổ sung)'}
-                      </span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            {/* Manifest Details Grid */}
-            {manifest && (
-              <div className="grid-3" style={{ marginBottom: 16 }}>
-                <div className="kpi-box">
-                  <div className="kpi-label">Kích thước tensor đầu vào</div>
-                  <div className="kpi-value mono">
-                    ({manifest.input_shape.join(', ')}) {manifest.dtype}
-                  </div>
-                  <div className="kpi-sub">2 kênh (I / Q) × {manifest.input_shape[1]} mẫu thời gian</div>
-                </div>
-                <div className="kpi-box">
-                  <div className="kpi-label">Các lớp điều chế mục tiêu</div>
-                  <div className="kpi-value" style={{ fontSize: 16 }}>
-                    {manifest.modulations.join(', ')}
-                  </div>
-                  <div className="kpi-sub">Số lớp K = {manifest.modulations.length} (Mốc đoán ngẫu nhiên 33.3%)</div>
-                </div>
-                <div className="kpi-box">
-                  <div className="kpi-label">Điều kiện kênh & SNR</div>
-                  <div className="kpi-value" style={{ fontSize: 16 }}>
-                    {manifest.channel_types?.join(', ') || 'AWGN, Rayleigh'}
-                  </div>
-                  <div className="kpi-sub">Dải SNR: {manifest.snrs ? `${manifest.snrs[0]} dB → ${manifest.snrs[manifest.snrs.length - 1]} dB` : 'Đa dạng'}</div>
+          {/* Compact Manifest KPIs */}
+          {manifest && (
+            <div className="grid-3" style={{ marginBottom: 14 }}>
+              <div className="kpi-box">
+                <div className="kpi-label">Tensor đầu vào</div>
+                <div className="kpi-value mono">
+                  ({manifest.input_shape.join(', ')}) {manifest.dtype}
                 </div>
               </div>
-            )}
-
-            {/* Checklist items */}
-            <div className="card-header" style={{ marginTop: 14 }}>
-              <h3 className="card-title" style={{ fontSize: 14.5 }}>Điều kiện sẵn sàng cho mạng CNN</h3>
+              <div className="kpi-box">
+                <div className="kpi-label">Lớp điều chế (K = {manifest.modulations.length})</div>
+                <div className="kpi-value" style={{ fontSize: 16 }}>
+                  {manifest.modulations.join(', ')}
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Kênh & SNR</div>
+                <div className="kpi-value" style={{ fontSize: 16 }}>
+                  {manifest.channel_types?.join(', ') || 'AWGN, Rayleigh'}
+                </div>
+                <div className="kpi-sub">
+                  {manifest.snrs ? `${manifest.snrs[0]} → ${manifest.snrs[manifest.snrs.length - 1]} dB` : 'Đa mức SNR'}
+                </div>
+              </div>
             </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Tiêu chí kiểm tra</th>
-                    <th>Trạng thái</th>
-                    <th>Mô tả chi tiết</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(readiness?.checklist || []).map((item) => (
-                    <tr key={item.key}>
-                      <td style={{ fontWeight: 600 }}>{item.label}</td>
-                      <td>
-                        <span className={`status-badge ${item.ready ? 'status-pass' : 'status-warn'}`}>
-                          {item.ready ? 'Đã đạt' : 'Chưa đạt'}
-                        </span>
-                      </td>
-                      <td>{item.detail}</td>
+          )}
+
+          {checklist.length > 0 && (
+            <CollapsibleSection
+              title={`Kiểm tra sẵn sàng (${checklistReadyCount}/${checklist.length} đạt)`}
+              defaultOpen={checklistReadyCount < checklist.length}
+            >
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Tiêu chí</th>
+                      <th>Trạng thái</th>
+                      <th>Chi tiết</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {checklist.map((item) => (
+                      <tr key={item.key}>
+                        <td style={{ fontWeight: 600 }}>{item.label}</td>
+                        <td>
+                          <span className={`status-badge ${item.ready ? 'status-pass' : 'status-warn'}`}>
+                            {item.ready ? 'Đạt' : 'Chưa đạt'}
+                          </span>
+                        </td>
+                        <td>{item.detail}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </CollapsibleSection>
+          )}
 
-            <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setActiveArea('train')}
-              >
-                Chuyển sang Khu vực 2: Huấn luyện & Đánh giá CNN →
-              </button>
-            </div>
+          <div style={{ marginTop: 14, display: 'flex', justifyContent: 'flex-end' }}>
+            <button type="button" className="btn btn-primary" onClick={() => setActiveArea('train')}>
+              Sang Khu vực 2: Huấn luyện →
+            </button>
           </div>
         </div>
       )}
@@ -763,22 +741,14 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
               {/* Run Selector Card */}
               <div className="card" style={{ marginTop: 0 }}>
                 <div className="card-header">
-                  <div>
-                    <h3 className="card-title" style={{ fontSize: 15 }}>Lượt chạy CNN đã lưu</h3>
-                    <p className="card-subtitle">Chọn để xem ngay biểu đồ & ma trận đã huấn luyện</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={refreshCnnRuns}
-                    title="Làm mới danh sách"
-                  >
+                  <h3 className="card-title" style={{ fontSize: 15 }}>Lượt chạy đã lưu</h3>
+                  <button type="button" className="btn btn-sm" onClick={refreshCnnRuns}>
                     Làm mới
                   </button>
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Chọn lượt chạy (Run)</label>
+                  <label className="form-label">Lượt chạy (Run)</label>
                   <select
                     className="form-select"
                     value={selectedRunId}
@@ -795,10 +765,8 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
                 {renderSeedSelector()}
                 {runDetail && (
-                  <div style={{ fontSize: 12.5, color: '#475569', background: '#f8fafc', padding: 10, borderRadius: 6, border: '1px solid #e2e8f0', display: 'grid', gap: 4 }}>
-                    <div><strong>Tập dữ liệu:</strong> {runDetail.dataset_name || runDetail.effective_config?.dataset_name || 'N/A'}</div>
-                    <div><strong>Đã đánh giá tập:</strong> <span className="mono">{runDetail.split_evaluated}</span></div>
-                    <div><strong>Các nhánh có sẵn:</strong> {Object.keys(runDetail.branch_details || {}).join(', ')}</div>
+                  <div style={{ fontSize: 12.5, color: '#475569' }}>
+                    Dataset: <strong>{runDetail.dataset_name || runDetail.effective_config?.dataset_name || 'N/A'}</strong> · Split: <span className="mono">{runDetail.split_evaluated}</span>
                   </div>
                 )}
               </div>
@@ -806,14 +774,11 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
               {/* Training Configuration Card */}
               <div className="card">
                 <div className="card-header">
-                  <div>
-                    <h3 className="card-title" style={{ fontSize: 15 }}>Thiết lập huấn luyện mới</h3>
-                    <p className="card-subtitle">Cấu hình mô hình CNN 1D trên 3 nhánh A / B / C</p>
-                  </div>
+                  <h3 className="card-title" style={{ fontSize: 15 }}>Huấn luyện mới</h3>
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Bộ dữ liệu đầu vào</label>
+                  <label className="form-label">Bộ dữ liệu</label>
                   <select
                     className="form-select"
                     value={selectedDatasetId}
@@ -828,22 +793,22 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Nhánh tín hiệu đưa vào CNN</label>
+                  <label className="form-label">Nhánh huấn luyện</label>
                   <select
                     className="form-select"
                     value={branch}
                     onChange={(e) => setBranch(e.target.value as 'A' | 'B' | 'C' | 'ALL')}
                   >
-                    <option value="ALL">Cả 3 nhánh (A, B, C) — So sánh công bằng</option>
-                    <option value="A">Nhánh A — Sau bỏ CP, trước FFT (Thời gian)</option>
-                    <option value="B">Nhánh B — Sau FFT, trước cân bằng (Tần số)</option>
-                    <option value="C">Nhánh C — Sau ước lượng LS + cân bằng ZF (Tần số)</option>
+                    <option value="ALL">Cả 3 nhánh (A, B, C)</option>
+                    <option value="A">Nhánh A (Thời gian)</option>
+                    <option value="B">Nhánh B (Sau FFT)</option>
+                    <option value="C">Nhánh C (Sau ZF)</option>
                   </select>
                 </div>
 
                 <div className="grid-2">
                   <div className="form-group">
-                    <label className="form-label">Số Epochs</label>
+                    <label className="form-label">Epochs</label>
                     <input
                       type="number"
                       className="form-input mono"
@@ -878,7 +843,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                   </div>
 
                   <div className="form-group">
-                    <label className="form-label">Patience dừng sớm</label>
+                    <label className="form-label">Patience</label>
                     <input
                       type="number"
                       className="form-input mono"
@@ -891,28 +856,24 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                 </div>
 
                 <div className="form-group">
-                  <label className="form-label">Thiết bị tính toán</label>
+                  <label className="form-label">Thiết bị</label>
                   <select
                     className="form-select"
                     value={device}
                     onChange={(e) => setDevice(e.target.value as 'auto' | 'cpu' | 'cuda')}
                   >
-                    <option value="auto">Tự động chọn (GPU nếu có, ngược lại CPU)</option>
-                    <option value="cpu">Chỉ dùng CPU</option>
-                    <option value="cuda">GPU (NVIDIA CUDA)</option>
+                    <option value="auto">Tự động (GPU/CPU)</option>
+                    <option value="cpu">CPU</option>
+                    <option value="cuda">GPU (CUDA)</option>
                   </select>
                 </div>
 
                 {/* Collapsible Advanced Options */}
-                <CollapsibleSection
-                  title="Tùy chọn nâng cao & Kiến trúc CNN"
-                  subtitle="Hệ số regularization, optimizer và cấu trúc các lớp mạng"
-                  defaultOpen={false}
-                >
-                  <div style={{ display: 'grid', gap: 10, fontSize: 13 }}>
+                <CollapsibleSection title="Tùy chọn nâng cao" defaultOpen={false}>
+                  <div style={{ display: 'grid', gap: 10 }}>
                     <div className="grid-2">
-                      <div className="form-group">
-                        <label className="form-label">Seed huấn luyện</label>
+                      <div className="form-group" style={{ marginBottom: 0 }}>
+                        <label className="form-label">Seed</label>
                         <input
                           type="number"
                           className="form-input mono"
@@ -920,7 +881,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           onChange={(e) => setTrainingSeed(Number(e.target.value))}
                         />
                       </div>
-                      <div className="form-group">
+                      <div className="form-group" style={{ marginBottom: 0 }}>
                         <label className="form-label">Weight decay</label>
                         <input
                           type="number"
@@ -931,37 +892,8 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                         />
                       </div>
                     </div>
-
-                    <div className="grid-2">
-                      <div className="form-group">
-                        <label className="form-label">Thuật toán tối ưu</label>
-                        <select
-                          className="form-select"
-                          value={optimizer}
-                          disabled
-                        >
-                          <option value="adam">Adam</option>
-                        </select>
-                      </div>
-                      <div className="form-group">
-                        <label className="form-label">Tiêu chí lưu checkpoint</label>
-                        <select
-                          className="form-select"
-                          value={checkpointMetric}
-                          disabled
-                        >
-                          <option value="val_loss">Loss Validation (thấp nhất)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div style={{ background: '#f8fafc', padding: 8, borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}>
-                      <strong>Kiến trúc PyTorch CNN 1D:</strong>
-                      <div className="mono" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                        • Lớp 1: Conv1d(2 -&gt; 64, k=7, p=3) + ReLU<br />
-                        • Lớp 2: Conv1d(64 -&gt; 128, k=5, p=2) + ReLU + AdaptAvgPool1d(1)<br />
-                        • FC: Linear(128 -&gt; 64) + ReLU + Dropout(0.3) + Linear(64 -&gt; 3)
-                      </div>
+                    <div style={{ fontSize: 12, color: '#64748b' }}>
+                      Adam · Lưu theo <span className="mono">val_loss</span> tốt nhất · CNN1D (50.499 tham số)
                     </div>
                   </div>
                 </CollapsibleSection>
@@ -974,7 +906,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                     onClick={handleStartTraining}
                     disabled={activeJob?.status === 'running'}
                   >
-                    Bắt đầu huấn luyện CNN
+                    Bắt đầu huấn luyện
                   </button>
 
                   <div style={{ display: 'flex', gap: 6 }}>
@@ -986,7 +918,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                       disabled={activeJob?.status === 'running' || !selectedRunId}
                       title="Đánh giá mọi checkpoint/seed trong lượt chạy trên tập Test"
                     >
-                      Đánh giá Test (mọi seed)
+                      Đánh giá Test
                     </button>
                     <button
                       type="button"
@@ -1036,13 +968,12 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                   {/* Results Header */}
                   <div className="card-header">
                     <div>
-                      <h3 className="card-title">Kết quả phân hệ CNN ({runDetail.run_id})</h3>
+                      <h3 className="card-title">Kết quả: {runDetail.run_id}</h3>
                       <p className="card-subtitle">
-                        Đánh giá chi tiết trên tập: <strong className="mono">{runDetail.split_evaluated.toUpperCase()}</strong> | Các lớp: {runDetail.class_names?.join(', ')}
+                        Split: <strong className="mono">{runDetail.split_evaluated.toUpperCase()}</strong> · {runDetail.class_names?.join(', ')}
                       </p>
                     </div>
 
-                    {/* Branch Pills Indicator */}
                     <div style={{ display: 'flex', gap: 6 }}>
                       {Object.keys(runDetail.branch_details || {}).map((bKey) => (
                         <span key={bKey} className={`branch-pill-${bKey}`}>
@@ -1059,33 +990,29 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                       className={`sub-tab-btn ${resultSubTab === 'curves' ? 'active' : ''}`}
                       onClick={() => setResultSubTab('curves')}
                     >
-                      1. Quá trình học (Training Curves)
+                      1. Quá trình học
                     </button>
                     <button
                       type="button"
                       className={`sub-tab-btn ${resultSubTab === 'snr_eval' ? 'active' : ''}`}
                       onClick={() => setResultSubTab('snr_eval')}
                     >
-                      2. So sánh A / B / C & Accuracy vs SNR
+                      2. Accuracy theo SNR
                     </button>
                     <button
                       type="button"
                       className={`sub-tab-btn ${resultSubTab === 'confusion' ? 'active' : ''}`}
                       onClick={() => setResultSubTab('confusion')}
                     >
-                      3. Ma trận nhầm lẫn (Confusion Matrix)
+                      3. Ma trận nhầm lẫn
                     </button>
                   </div>
 
-                  {/* ------------------------------------------------------------- */}
-                  {/* Sub-tab 1: Training Curves                                    */}
-                  {/* ------------------------------------------------------------- */}
+                  {/* Sub-tab 1: Training Curves */}
                   {resultSubTab === 'curves' && (
                     <div>
-                      {/* Branch view toggle for curves */}
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                          <span style={{ fontSize: 13, fontWeight: 600 }}>Xem đường cong của nhánh:</span>
                           {(['A', 'B', 'C'] as const).map((b) => {
                             const hasBranch = !!runDetail.branch_details[b];
                             return (
@@ -1096,7 +1023,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                                 disabled={!hasBranch}
                                 onClick={() => setSelectedBranchView(b)}
                               >
-                                Nhánh {b} {!hasBranch && '(Không có)'}
+                                Nhánh {b}
                               </button>
                             );
                           })}
@@ -1104,7 +1031,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
                         {activeBranchDetail && (
                           <div style={{ fontSize: 12.5, color: '#475569' }}>
-                            <strong>Best Epoch:</strong> <span className="mono">{activeBranchDetail.best_epoch ?? 'N/A'}</span> | <strong>Best Val Loss:</strong> <span className="mono">{activeBranchDetail.best_val_loss?.toFixed(4) ?? 'N/A'}</span> | <strong>Best Val Acc:</strong> <span className="mono">{activeBranchDetail.best_val_acc ? `${(activeBranchDetail.best_val_acc * 100).toFixed(1)}%` : 'N/A'}</span>
+                            Best Epoch: <strong className="mono">{activeBranchDetail.best_epoch ?? 'N/A'}</strong> · Val Loss: <strong className="mono">{activeBranchDetail.best_val_loss?.toFixed(4) ?? 'N/A'}</strong> · Val Acc: <strong className="mono">{activeBranchDetail.best_val_acc ? `${(activeBranchDetail.best_val_acc * 100).toFixed(1)}%` : 'N/A'}</strong>
                           </div>
                         )}
                       </div>
@@ -1114,46 +1041,40 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           <div className="grid-2">
                             <div>
                               <PlotView
-                                title={`Đường cong Hàm mất mát (Loss) — Nhánh ${selectedBranchView}`}
+                                title={`Loss — Nhánh ${selectedBranchView}`}
                                 data={trainingCurvesData.lossData}
                                 height={280}
                                 layout={{
                                   xaxis: { title: 'Epoch' },
-                                  yaxis: { title: 'Cross-Entropy Loss' },
+                                  yaxis: { title: 'Loss' },
                                 }}
                               />
                             </div>
                             <div>
                               <PlotView
-                                title={`Đường cong Độ chính xác (Accuracy %) — Nhánh ${selectedBranchView}`}
+                                title={`Accuracy (%) — Nhánh ${selectedBranchView}`}
                                 data={trainingCurvesData.accData}
                                 height={280}
                                 layout={{
                                   xaxis: { title: 'Epoch' },
-                                  yaxis: { title: 'Độ chính xác (%)', range: [0, 105] },
+                                  yaxis: { title: 'Accuracy (%)', range: [0, 105] },
                                 }}
                               />
                             </div>
                           </div>
 
-                          {/* Epoch History Table (Collapsible) */}
                           <div style={{ marginTop: 12 }}>
-                            <CollapsibleSection
-                              title="Bảng số liệu từng vòng lặp (Epochs History)"
-                              subtitle="Chi tiết Loss, Accuracy và Learning rate qua từng epoch"
-                              defaultOpen={false}
-                            >
+                            <CollapsibleSection title="Bảng lịch sử theo epoch" defaultOpen={false}>
                               <div className="table-wrap" style={{ maxHeight: 240, overflowY: 'auto' }}>
                                 <table className="data-table">
                                   <thead>
                                     <tr>
                                       <th>Epoch</th>
                                       <th>Train Loss</th>
-                                      <th>Train Acc (%)</th>
+                                      <th>Train Acc</th>
                                       <th>Val Loss</th>
-                                      <th>Val Acc (%)</th>
-                                      <th>Learning Rate</th>
-                                      <th>Thời gian (s)</th>
+                                      <th>Val Acc</th>
+                                      <th>Time (s)</th>
                                     </tr>
                                   </thead>
                                   <tbody>
@@ -1161,14 +1082,11 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                                       const isBest = h.epoch === activeBranchDetail.best_epoch;
                                       return (
                                         <tr key={h.epoch} style={isBest ? { background: '#f0fdf4', fontWeight: 600 } : {}}>
-                                          <td className="mono">
-                                            {h.epoch} {isBest && '★ (Best)'}
-                                          </td>
+                                          <td className="mono">{h.epoch}{isBest ? ' ★' : ''}</td>
                                           <td className="mono">{h.train_loss.toFixed(4)}</td>
                                           <td className="mono">{(h.train_acc * 100).toFixed(2)}%</td>
                                           <td className="mono">{h.val_loss.toFixed(4)}</td>
                                           <td className="mono">{(h.val_acc * 100).toFixed(2)}%</td>
-                                          <td className="mono">{h.lr}</td>
                                           <td className="mono">{h.time_sec.toFixed(2)}</td>
                                         </tr>
                                       );
@@ -1181,18 +1099,15 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                         </div>
                       ) : (
                         <div style={{ padding: '24px 12px', textAlign: 'center', color: '#64748b' }}>
-                          Lượt chạy này không lưu lịch sử epoch chi tiết của Nhánh {selectedBranchView}.
+                          Không có lịch sử epoch cho Nhánh {selectedBranchView}.
                         </div>
                       )}
                     </div>
                   )}
 
-                  {/* ------------------------------------------------------------- */}
-                  {/* Sub-tab 2: Comparative Curves & Accuracy vs SNR               */}
-                  {/* ------------------------------------------------------------- */}
+                  {/* Sub-tab 2: Comparative Curves & Accuracy vs SNR */}
                   {resultSubTab === 'snr_eval' && (
                     <div>
-                      {/* Metric Summary Cards for Branches A, B, C */}
                       <div className="grid-3" style={{ marginBottom: 14 }}>
                         {(['A', 'B', 'C'] as const).map((b) => {
                           const br = runDetail.branch_details[b];
@@ -1206,90 +1121,73 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                                   {b === 'A' ? 'Sau CP' : b === 'B' ? 'Sau FFT' : 'Sau ZF'}
                                 </span>
                               </div>
-                              <div style={{ marginTop: 6 }}>
-                                <div style={{ fontSize: 12, color: '#64748b' }}>Overall Accuracy</div>
-                                <div className="kpi-value mono" style={{ fontSize: 20 }}>
-                                  {br?.metrics?.overall_accuracy !== undefined
-                                    ? `${(br.metrics.overall_accuracy * 100).toFixed(1)}%`
-                                    : 'N/A'}
-                                </div>
+                              <div className="kpi-value mono" style={{ fontSize: 20, marginTop: 6 }}>
+                                {br?.metrics?.overall_accuracy !== undefined
+                                  ? `${(br.metrics.overall_accuracy * 100).toFixed(1)}%`
+                                  : 'N/A'}
                               </div>
                               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#475569', marginTop: 4 }}>
-                                <span>Macro-F1: <strong className="mono">{br?.metrics?.macro_f1?.toFixed(3) ?? 'N/A'}</strong></span>
-                                <span>Mẫu: <strong className="mono">{br?.metrics?.total_samples ?? 'N/A'}</strong></span>
+                                <span>F1: <strong className="mono">{br?.metrics?.macro_f1?.toFixed(3) ?? 'N/A'}</strong></span>
+                                <span>N: <strong className="mono">{br?.metrics?.total_samples ?? 'N/A'}</strong></span>
                               </div>
                             </div>
                           );
                         })}
                       </div>
 
-                      {/* Filter Controls for SNR Curves */}
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                          <span style={{ fontSize: 13, fontWeight: 600 }}>Kênh hiển thị:</span>
                           <button
                             type="button"
                             className={`btn btn-sm ${snrFilterChannel === 'overall' ? 'btn-primary' : ''}`}
                             onClick={() => setSnrFilterChannel('overall')}
                           >
-                            Tổng hợp (Overall)
+                            Tổng hợp
                           </button>
                           <button
                             type="button"
                             className={`btn btn-sm ${snrFilterChannel === 'awgn' ? 'btn-primary' : ''}`}
                             onClick={() => setSnrFilterChannel('awgn')}
                           >
-                            Kênh AWGN
+                            AWGN
                           </button>
                           <button
                             type="button"
                             className={`btn btn-sm ${snrFilterChannel === 'rayleigh' ? 'btn-primary' : ''}`}
                             onClick={() => setSnrFilterChannel('rayleigh')}
                           >
-                            Kênh Rayleigh (Đa đường)
+                            Rayleigh
                           </button>
                         </div>
 
                         <span style={{ fontSize: 12, color: '#64748b' }}>
-                          Mốc ngẫu nhiên (Random guess): <strong className="mono">33.3%</strong>
+                          Mốc ngẫu nhiên: <strong className="mono">33.3%</strong>
                         </span>
                       </div>
 
-                      {/* Accuracy vs SNR Plot */}
                       <PlotView
-                        title={`Độ chính xác nhận dạng điều chế theo SNR (dB) — ${
+                        title={`Accuracy theo SNR (dB) — ${
                           snrFilterChannel === 'overall'
-                            ? 'Tổng hợp mọi kênh'
+                            ? 'Tổng hợp'
                             : snrFilterChannel === 'awgn'
-                            ? 'Riêng kênh AWGN'
-                            : 'Riêng kênh Rayleigh'
+                            ? 'AWGN'
+                            : 'Rayleigh'
                         }`}
                         data={snrCurvesPlotData}
                         height={330}
                         layout={{
-                          xaxis: { title: 'Mức SNR (dB)', gridcolor: '#e2e8f0' },
-                          yaxis: { title: 'Độ chính xác (%)', range: [0, 105], gridcolor: '#e2e8f0' },
+                          xaxis: { title: 'SNR (dB)', gridcolor: '#e2e8f0' },
+                          yaxis: { title: 'Accuracy (%)', range: [0, 105], gridcolor: '#e2e8f0' },
                         }}
                       />
-
-                      {/* Scientific Remark Alert */}
-                      <div className="banner banner-info" style={{ marginTop: 12, marginBottom: 0 }}>
-                        <div style={{ fontSize: 13 }}>
-                          <strong>Nhận xét khoa học:</strong> Nhánh C (sau cân bằng ZF) cho độ chính xác nhận dạng vượt trội ở SNR thấp nhờ đã được loại bỏ méo đa đường của kênh Rayleigh. Nhánh B giữ nguyên phổ tần số nhưng bị ảnh hưởng bởi đáp ứng kênh H(f). Nhánh A (miền thời gian) chịu ảnh hưởng nặng nhất từ méo phân tán trễ.
-                        </div>
-                      </div>
                     </div>
                   )}
 
-                  {/* ------------------------------------------------------------- */}
-                  {/* Sub-tab 3: Confusion Matrix                                   */}
-                  {/* ------------------------------------------------------------- */}
+                  {/* Sub-tab 3: Confusion Matrix */}
                   {resultSubTab === 'confusion' && (
                     <div>
-                      {/* Matrix View Options */}
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                          <span style={{ fontSize: 13, fontWeight: 600 }}>Xem ma trận của:</span>
+                        <div style={{ display: 'flex', gap: 6 }}>
                           {(['A', 'B', 'C'] as const).map((b) => (
                             <button
                               key={b}
@@ -1303,36 +1201,31 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           ))}
                         </div>
 
-                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                          <span style={{ fontSize: 13, fontWeight: 600 }}>Hiển thị theo:</span>
+                        <div style={{ display: 'flex', gap: 6 }}>
                           <button
                             type="button"
                             className={`btn btn-sm ${cmMode === 'norm' ? 'btn-primary' : ''}`}
                             onClick={() => setCmMode('norm')}
                           >
-                            Tỷ lệ chuẩn hóa (%)
+                            Tỷ lệ (%)
                           </button>
                           <button
                             type="button"
                             className={`btn btn-sm ${cmMode === 'counts' ? 'btn-primary' : ''}`}
                             onClick={() => setCmMode('counts')}
                           >
-                            Số lượng mẫu (Count)
+                            Số mẫu
                           </button>
                         </div>
                       </div>
 
-                      {/* Confusion Matrix Table Display */}
                       {activeBranchDetail && (activeBranchDetail.confusion_matrix_raw || activeBranchDetail.confusion_matrix_norm) ? (
-                        <div style={{ maxWidth: 520, margin: '0 auto' }}>
-                          <div style={{ textAlign: 'center', fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                            Lớp dự đoán của CNN (Predicted) →
-                          </div>
+                        <div style={{ maxWidth: 480, margin: '0 auto' }}>
                           <div className="table-wrap">
                             <table className="data-table" style={{ textAlign: 'center' }}>
                               <thead>
                                 <tr>
-                                  <th style={{ width: 130 }}>Thực tế (True) ↓</th>
+                                  <th style={{ width: 130 }}>Thực tế \ Dự đoán</th>
                                   {runDetail.class_names?.map((cName) => (
                                     <th key={cName} style={{ textAlign: 'center', fontWeight: 700 }}>
                                       {cName}
@@ -1384,7 +1277,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                         </div>
                       ) : (
                         <div style={{ padding: '24px 12px', textAlign: 'center', color: '#64748b' }}>
-                          Chưa có dữ liệu ma trận nhầm lẫn cho Nhánh {selectedBranchView}.
+                          Chưa có ma trận nhầm lẫn cho Nhánh {selectedBranchView}.
                         </div>
                       )}
                     </div>
@@ -1397,26 +1290,19 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
       )}
 
       {/* ========================================================================= */}
-      {/* KHU VỰC 3: ĐỐI CHIẾU "KHÔNG CÓ CNN" VS "CÓ CNN PHÍA THU" (BLIND RECEIVER)  */}
+      {/* KHU VỰC 3: SO SÁNH BỘ THU (KHÔNG CNN VS CÓ CNN)                           */}
       {/* ========================================================================= */}
       {activeArea === 'compare' && (
         <div>
-          {/* Controls Card */}
           <div className="card">
             <div className="card-header">
-              <div>
-                <h2 className="card-title">Khu vực 3: Đối chiếu "Bộ thu KHÔNG CÓ CNN" vs "Bộ thu CÓ CNN phía thu"</h2>
-                <p className="card-subtitle">
-                  Nhận dạng điều chế từ I/Q; BER chỉ hiển thị khi có dữ liệu đối chiếu phù hợp.
-                </p>
-              </div>
+              <h2 className="card-title">So sánh Bộ thu: Không có CNN vs Có CNN</h2>
             </div>
 
             <div className="grid-3" style={{ marginBottom: 12 }}>
-              {/* Source Mode */}
               <div className="form-group">
-                <label className="form-label">Nguồn khung tín hiệu đầu vào</label>
-                <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
+                <label className="form-label">Nguồn khung</label>
+                <div style={{ display: 'flex', gap: 12, marginTop: 6 }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, cursor: 'pointer' }}>
                     <input
                       type="radio"
@@ -1424,7 +1310,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                       checked={compareSourceMode === 'simulate'}
                       onChange={() => setCompareSourceMode('simulate')}
                     />
-                    Mô phỏng khung mới
+                    Mô phỏng mới
                   </label>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 13, cursor: 'pointer' }}>
                     <input
@@ -1433,29 +1319,28 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                       checked={compareSourceMode === 'dataset'}
                       onChange={() => setCompareSourceMode('dataset')}
                     />
-                    Lấy khung từ dataset (.npz)
+                    Từ dataset
                   </label>
                 </div>
               </div>
 
-              {/* Simulation params or Dataset Picker */}
               {compareSourceMode === 'simulate' ? (
                 <>
                   <div className="form-group">
-                    <label className="form-label">Điều chế phát thực tế (y)</label>
+                    <label className="form-label">Điều chế phát</label>
                     <select
                       className="form-select"
                       value={compareModType}
                       onChange={(e) => setCompareModType(e.target.value)}
                     >
-                      <option value="QPSK">QPSK (2 bit/ký hiệu)</option>
-                      <option value="16QAM">16QAM (4 bit/ký hiệu)</option>
-                      <option value="64QAM">64QAM (6 bit/ký hiệu)</option>
+                      <option value="QPSK">QPSK</option>
+                      <option value="16QAM">16QAM</option>
+                      <option value="64QAM">64QAM</option>
                     </select>
                   </div>
 
                   <div className="form-group">
-                    <label className="form-label">Kênh & Mức SNR</label>
+                    <label className="form-label">Kênh & SNR (dB)</label>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <select
                         className="form-select"
@@ -1480,7 +1365,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
               ) : (
                 <>
                   <div className="form-group">
-                    <label className="form-label">Chọn bộ dữ liệu .npz</label>
+                    <label className="form-label">Dataset (.npz)</label>
                     <select
                       className="form-select"
                       value={selectedDatasetId}
@@ -1494,7 +1379,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                     </select>
                   </div>
                   <div className="form-group">
-                    <label className="form-label">Chỉ số khung (Frame ID)</label>
+                    <label className="form-label">Frame ID</label>
                     <input
                       type="number"
                       className="form-input mono"
@@ -1509,7 +1394,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
             <div className="grid-3" style={{ alignItems: 'flex-end', borderTop: '1px solid #e2e8f0', paddingTop: 12 }}>
               <div className="form-group" style={{ marginBottom: 0 }}>
-                <label className="form-label">Chọn mô hình CNN đã huấn luyện</label>
+                <label className="form-label">Mô hình CNN</label>
                 <select
                   className="form-select"
                   value={selectedRunId}
@@ -1523,35 +1408,40 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                 </select>
               </div>
 
-              <div className="form-group" style={{ marginBottom: 0 }}>
-                {renderSeedSelector()}
-                <label className="form-label">Nhánh checkpoint</label>
-                <select className="form-select" value={compareBranch} onChange={(event) => setCompareBranch(event.target.value)}>
-                  {['A', 'B', 'C'].map((branch) => <option key={branch} value={branch}>{branch}</option>)}
-                </select>
-              </div>
-              <div className="form-group" style={{ marginBottom: 0 }}>
-                <label className="form-label">Giả định của máy thu truyền thống</label>
-                <select
-                  className="form-select"
-                  value={compareAssumedMod}
-                  onChange={(e) => setCompareAssumedMod(e.target.value)}
-                >
-                  <option value="QPSK">Giả định QPSK</option>
-                  <option value="16QAM">Giả định 16QAM</option>
-                  <option value="64QAM">Giả định 64QAM</option>
-                </select>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {renderSeedSelector(true)}
+                <div className="form-group" style={{ marginBottom: 0, flex: 1 }}>
+                  <label className="form-label">Nhánh</label>
+                  <select className="form-select" value={compareBranch} onChange={(event) => setCompareBranch(event.target.value)}>
+                    {['A', 'B', 'C'].map((b) => <option key={b} value={b}>{b}</option>)}
+                  </select>
+                </div>
               </div>
 
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleRunReceiverCompare}
-                disabled={compareLoading || loadingRunDetail || !selectedRunId || !runDetail}
-                style={{ height: 38 }}
-              >
-                {compareLoading ? 'Đang phân tích...' : 'Chạy so sánh hai luồng thu'}
-              </button>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+                <div className="form-group" style={{ marginBottom: 0, flex: 1 }}>
+                  <label className="form-label">Giả định bộ thu cũ</label>
+                  <select
+                    className="form-select"
+                    value={compareAssumedMod}
+                    onChange={(e) => setCompareAssumedMod(e.target.value)}
+                  >
+                    <option value="QPSK">QPSK</option>
+                    <option value="16QAM">16QAM</option>
+                    <option value="64QAM">64QAM</option>
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleRunReceiverCompare}
+                  disabled={compareLoading || loadingRunDetail || !selectedRunId || !runDetail}
+                  style={{ height: 38, whiteSpace: 'nowrap' }}
+                >
+                  {compareLoading ? 'Đang chạy...' : 'So sánh'}
+                </button>
+              </div>
             </div>
 
             {compareError && (
@@ -1561,51 +1451,36 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
             )}
           </div>
 
-          {/* Comparison Side-by-Side Display */}
           {compareResult && (
             <div>
-              {/* Frame Info Summary Banner */}
-              <div className="banner banner-info" style={{ marginTop: 16 }}>
-                <div>
-                  <strong>Khung phát:</strong> Điều chế thật $y =$ <strong className="mono">{compareResult.frame_info.true_modulation}</strong> | Kênh: <strong className="mono">{compareResult.frame_info.channel_type.toUpperCase()}</strong> | SNR: <strong className="mono">{compareResult.frame_info.snr_db} dB</strong> | Nguồn: <span className="mono">{compareResult.frame_info.source_mode}</span>
-                </div>
+              <div className="banner banner-info" style={{ marginTop: 14 }}>
+                <span>
+                  Khung phát: <strong className="mono">{compareResult.frame_info.true_modulation}</strong> · Kênh <strong className="mono">{compareResult.frame_info.channel_type.toUpperCase()}</strong> · SNR <strong className="mono">{compareResult.frame_info.snr_db} dB</strong>
+                </span>
               </div>
 
               <div className="grid-2">
-                {/* Column 1: Traditional Receiver (Without CNN) */}
+                {/* Column 1: Without CNN */}
                 <div className="card" style={{ borderTop: '4px solid #64748b' }}>
                   <div className="card-header">
-                    <div>
-                      <h3 className="card-title" style={{ color: '#334155' }}>
-                        1. Máy thu Truyền thống (KHÔNG CÓ CNN)
-                      </h3>
-                      <p className="card-subtitle">
-                        Phải cấu hình tĩnh hoặc phụ thuộc vào bản tin báo hiệu điều khiển
-                      </p>
-                    </div>
-                    <span
-                      className={`status-badge ${
-                        compareResult.traditional_receiver.is_assumed_correct
-                          ? 'status-pass'
-                          : 'status-fail'
-                      }`}
-                    >
-                      {compareResult.traditional_receiver.is_assumed_correct
-                        ? 'Khớp giả định điều chế'
-                        : 'SAI lệch giả định điều chế'}
+                    <h3 className="card-title" style={{ color: '#334155' }}>
+                      1. Không có CNN (Truyền thống)
+                    </h3>
+                    <span className={`status-badge ${compareResult.traditional_receiver.is_assumed_correct ? 'status-pass' : 'status-fail'}`}>
+                      {compareResult.traditional_receiver.is_assumed_correct ? 'Khớp giả định' : 'Sai giả định'}
                     </span>
                   </div>
 
-                  {/* Physical Metrics Grid */}
                   <div className="grid-3" style={{ marginBottom: 12 }}>
                     <div className="kpi-box">
-                      <div className="kpi-label">BER giải điều chế</div>
+                      <div className="kpi-label">BER</div>
                       <div
                         className="kpi-value mono"
                         style={{
                           color:
-                            compareResult.traditional_receiver.ber === null ? '#64748b' :
-                            compareResult.traditional_receiver.ber > 0.05
+                            compareResult.traditional_receiver.ber === null
+                              ? '#64748b'
+                              : compareResult.traditional_receiver.ber > 0.05
                               ? '#dc2626'
                               : '#16a34a',
                         }}
@@ -1614,11 +1489,6 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           ? compareResult.traditional_receiver.ber.toFixed(4)
                           : 'N/A'}
                       </div>
-                      <div className="kpi-sub">
-                        {compareResult.traditional_receiver.is_assumed_correct
-                          ? 'Biết đúng điều chế'
-                          : 'Giả định điều chế khác nhãn phát'}
-                      </div>
                     </div>
 
                     <div className="kpi-box">
@@ -1626,7 +1496,6 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                       <div className="kpi-value mono">
                         {(compareResult.traditional_receiver.evm_b_pct?.toFixed(1) ?? 'N/A')}%
                       </div>
-                      <div className="kpi-sub">Sau FFT (trước cân bằng)</div>
                     </div>
 
                     <div className="kpi-box">
@@ -1634,30 +1503,28 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                       <div className="kpi-value mono">
                         {(compareResult.traditional_receiver.evm_c_pct?.toFixed(1) ?? 'N/A')}%
                       </div>
-                      <div className="kpi-sub">Sau ước lượng LS + ZF</div>
                     </div>
                   </div>
 
-                  {/* Constellation Toggle & Plot */}
                   <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
                     <button
                       type="button"
                       className={`btn btn-sm ${constellationTab === 'C' ? 'btn-primary' : ''}`}
                       onClick={() => setConstellationTab('C')}
                     >
-                      Chòm sao Nhánh C (Sau ZF)
+                      Nhánh C (Sau ZF)
                     </button>
                     <button
                       type="button"
                       className={`btn btn-sm ${constellationTab === 'B' ? 'btn-primary' : ''}`}
                       onClick={() => setConstellationTab('B')}
                     >
-                      Chòm sao Nhánh B (Trước cân bằng)
+                      Nhánh B (Sau FFT)
                     </button>
                   </div>
 
                   <PlotView
-                    title={`Chòm sao I/Q Nhánh ${constellationTab} (Bộ thu OFDM)`}
+                    title={`Chòm sao Nhánh ${constellationTab}`}
                     data={[
                       {
                         x:
@@ -1674,64 +1541,49 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           size: 5,
                           color: constellationTab === 'C' ? '#7c3aed' : '#ea580c',
                         },
-                        name: `Ký hiệu Nhánh ${constellationTab}`,
+                        name: `Nhánh ${constellationTab}`,
                       },
                     ]}
                     height={260}
                     equalAspect={true}
                     layout={{
-                      xaxis: { title: 'Đồng pha (In-Phase I)' },
-                      yaxis: { title: 'Vuông pha (Quadrature Q)' },
+                      xaxis: { title: 'I' },
+                      yaxis: { title: 'Q' },
                     }}
                   />
-
-                  <div style={{ fontSize: 12.5, color: '#475569', marginTop: 10, background: '#f8fafc', padding: 8, borderRadius: 6 }}>
-                    {compareResult.traditional_receiver.note}
-                  </div>
                 </div>
 
-                {/* Column 2: Intelligent Blind Receiver (With CNN) */}
+                {/* Column 2: With CNN */}
                 <div className="card" style={{ borderTop: '4px solid #7c3aed' }}>
                   <div className="card-header">
-                    <div>
-                      <h3 className="card-title" style={{ color: '#5b21b6' }}>
-                        2. Máy thu Thông minh (CÓ CNN PHÍA THU)
-                      </h3>
-                      <p className="card-subtitle">
-                        Máy thu mù (Blind Receiver): Tự nhận dạng từ vector I/Q (2, 128)
-                      </p>
-                    </div>
-                    <span
-                      className={`status-badge ${
-                        compareResult.cnn_receiver.is_correct ? 'status-pass' : 'status-warn'
-                      }`}
-                    >
-                      {compareResult.cnn_receiver.is_correct
-                        ? 'Nhận dạng ĐÚNG điều chế'
-                        : 'Nhận dạng nhầm'}
+                    <h3 className="card-title" style={{ color: '#5b21b6' }}>
+                      2. Có CNN (Tự nhận dạng)
+                    </h3>
+                    <span className={`status-badge ${compareResult.cnn_receiver.is_correct ? 'status-pass' : 'status-warn'}`}>
+                      {compareResult.cnn_receiver.is_correct ? 'Đúng điều chế' : 'Nhận dạng nhầm'}
                     </span>
                   </div>
 
-                  {/* CNN Predictions Metric Cards */}
                   <div className="grid-3" style={{ marginBottom: 12 }}>
                     <div className="kpi-box">
-                      <div className="kpi-label">Dự đoán của CNN (ŷ)</div>
-                      <div className="kpi-value mono" style={{ color: '#7c3aed', fontSize: 22 }}>
+                      <div className="kpi-label">Dự đoán CNN</div>
+                      <div className="kpi-value mono" style={{ color: '#7c3aed', fontSize: 20 }}>
                         {compareResult.cnn_receiver.predicted_modulation}
                       </div>
                       <div className="kpi-sub">
-                        Độ tự tin: <strong className="mono">{compareResult.cnn_receiver.confidence_pct.toFixed(1)}%</strong>
+                        <strong className="mono">{compareResult.cnn_receiver.confidence_pct.toFixed(1)}%</strong>
                       </div>
                     </div>
 
                     <div className="kpi-box">
-                      <div className="kpi-label">BER sau khôi phục</div>
+                      <div className="kpi-label">BER sau CNN</div>
                       <div
                         className="kpi-value mono"
                         style={{
                           color:
-                            compareResult.cnn_receiver.ber_after_cnn === null ? '#64748b' :
-                            compareResult.cnn_receiver.ber_after_cnn > 0.05
+                            compareResult.cnn_receiver.ber_after_cnn === null
+                              ? '#64748b'
+                              : compareResult.cnn_receiver.ber_after_cnn > 0.05
                               ? '#dc2626'
                               : '#16a34a',
                         }}
@@ -1740,25 +1592,18 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           ? compareResult.cnn_receiver.ber_after_cnn.toFixed(4)
                           : 'N/A'}
                       </div>
-                      <div className="kpi-sub">
-                        {compareResult.cnn_receiver.is_correct
-                          ? 'Nhận dạng đúng điều chế'
-                          : 'Lệch điều chế'}
-                      </div>
                     </div>
 
                     <div className="kpi-box">
-                      <div className="kpi-label">Thời gian suy luận</div>
+                      <div className="kpi-label">Suy luận (Nhánh {compareResult.cnn_receiver.evaluated_branch})</div>
                       <div className="kpi-value mono">
                         {compareResult.cnn_receiver.inference_time_ms.toFixed(2)} ms
                       </div>
-                      <div className="kpi-sub">Đánh giá trên Nhánh {compareResult.cnn_receiver.evaluated_branch}</div>
                     </div>
                   </div>
 
-                  {/* Softmax Probability Bar Chart */}
                   <PlotView
-                    title="Phân bố Xác suất Softmax của các lớp điều chế (%)"
+                    title="Xác suất Softmax (%)"
                     data={[
                       {
                         x: Object.keys(compareResult.cnn_receiver.probabilities || {}),
@@ -1776,25 +1621,20 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                         },
                       },
                     ]}
-                    height={210}
+                    height={200}
                     layout={{
-                      xaxis: { title: 'Kiểu điều chế' },
+                      xaxis: { title: 'Lớp' },
                       yaxis: { title: 'Xác suất (%)', range: [0, 105] },
                     }}
                   />
 
-                  {/* Comparison across Branches A, B, C */}
                   <div style={{ marginTop: 10 }}>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
-                      Đối chiếu dự đoán của cả 3 nhánh A / B / C trên khung này:
-                    </div>
                     <div className="table-wrap">
                       <table className="data-table">
                         <thead>
                           <tr>
                             <th>Nhánh</th>
-                            <th>Mô tả vị trí</th>
-                            <th>Dự đoán ŷ</th>
+                            <th>Dự đoán</th>
                             <th>Độ tự tin</th>
                             <th>Kết quả</th>
                           </tr>
@@ -1806,10 +1646,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                             return (
                               <tr key={bKey}>
                                 <td style={{ fontWeight: 700 }}>Nhánh {bKey}</td>
-                                <td>{bKey === 'A' ? 'Sau bỏ CP' : bKey === 'B' ? 'Sau FFT' : 'Sau ZF'}</td>
-                                <td className="mono" style={{ fontWeight: 700 }}>
-                                  {p.predicted_mod || 'N/A'}
-                                </td>
+                                <td className="mono" style={{ fontWeight: 700 }}>{p.predicted_mod || 'N/A'}</td>
                                 <td className="mono">{p.confidence_pct ? `${p.confidence_pct.toFixed(1)}%` : 'N/A'}</td>
                                 <td>
                                   <span className={`status-badge ${p.is_correct ? 'status-pass' : 'status-warn'}`}>
@@ -1825,58 +1662,10 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                   </div>
                 </div>
               </div>
-
-              {/* Scientific Conclusion Box */}
-              <div className="card" style={{ marginTop: 16, background: '#f8fafc', borderLeft: '4px solid #1e40af' }}>
-                <h4 style={{ margin: '0 0 6px 0', fontSize: 14.5, color: '#1e40af' }}>
-                  Ý nghĩa Khoa học & Ứng dụng Thực tiễn
-                </h4>
-                <div style={{ fontSize: 13.5, color: '#334155', lineHeight: 1.6 }}>
-                  {compareResult.scientific_conclusion}
-                </div>
-              </div>
             </div>
           )}
         </div>
       )}
-
-      {/* ========================================================================= */}
-      {/* THÔNG TIN KỸ THUẬT & HỢP ĐỒNG TÍCH HỢP (COLLAPSIBLE CHÂN TRANG)           */}
-      {/* ========================================================================= */}
-      <div className="card" style={{ marginTop: 24 }}>
-        <CollapsibleSection
-          title="Thông tin kỹ thuật & Hợp đồng dữ liệu PyTorch CNN"
-          subtitle="Quy ước tensor (2, 128), quy tắc chuẩn hóa RMS và hợp đồng tích hợp backend"
-          defaultOpen={false}
-          variant="technical"
-        >
-          <div style={{ fontSize: 13, display: 'grid', gap: 10, color: '#475569' }}>
-            <div>
-              Hệ thống tuân thủ hợp đồng dữ liệu chuẩn hóa RMS theo từng cửa sổ và không áp dụng chuẩn hóa lặp lại khi nạp tensor từ tệp <code className="mono">.npz</code>.
-            </div>
-            <div className="table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Tên hợp đồng</th>
-                    <th>Vai trò kiến trúc</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(readiness?.contracts_documented || []).map((c) => (
-                    <tr key={c.name}>
-                      <td className="mono" style={{ fontWeight: 700 }}>
-                        {c.name}
-                      </td>
-                      <td>{c.description}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </CollapsibleSection>
-      </div>
     </div>
   );
 };

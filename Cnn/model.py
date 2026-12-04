@@ -13,7 +13,7 @@ Let N_b = batch_size, L = window length (e.g., 128 samples):
 1. Input:                  (N_b, 2, L)       [Channel 0: In-phase I, Channel 1: Quadrature Q]
 2. Conv1d(2->64, k=7, p=3):(N_b, 64, L)      [L_out = floor((L + 2*3 - 7)/1) + 1 = L]
 3. ReLU:                   (N_b, 64, L)
-4. Conv1d(64->128, k=5, p=2):(N_b, 128, L)   [L_out = floor((L + 2*2 - 5)/1) + 1 = L]
+4. Conv1d(64->128, k=5 , p=2):(N_b, 128, L)   [L_out = floor((L + 2*2 - 5)/1) + 1 = L]
 5. ReLU:                   (N_b, 128, L)
 6. AdaptiveAvgPool1d(1):   (N_b, 128, 1)     [Averages across time/frequency dimension L -> 1]
 7. Flatten(start_dim=1):   (N_b, 128)

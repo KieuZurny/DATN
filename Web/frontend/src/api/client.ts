@@ -1,3 +1,4 @@
+import type { ActivationTraceRequest, ActivationTraceResponse } from '../types/cnnFlow';
 /**
  * Typed HTTP client for the OFDM & CNN Lab FastAPI backend (`Web/frontend/src/api/client.ts`).
  */
@@ -278,6 +279,17 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(req),
     });
+    return data;
+  },
+
+  async getActivationTrace(req: ActivationTraceRequest): Promise<ActivationTraceResponse> {
+    const { status, data } = await requestJson<ActivationTraceResponse>('/cnn/activation-trace', {
+      method: 'POST', body: JSON.stringify(req),
+    });
+    if (status !== 200) {
+      const detail = (data as any)?.detail;
+      throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail || data));
+    }
     return data;
   },
 

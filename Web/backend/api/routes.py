@@ -11,6 +11,7 @@ import uuid
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from Web.backend.api.schemas import CNNActivationTraceRequest
 
 from Web.backend.adapters.cnn_contract import (
     TrainConfig,
@@ -432,3 +433,13 @@ def cnn_receiver_compare_endpoint(req: CNNReceiverCompareRequest) -> Dict[str, A
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Lỗi mô phỏng so sánh bộ thu: {exc}") from exc
 
+
+
+@router.post("/cnn/activation-trace")
+def cnn_activation_trace_endpoint(req: CNNActivationTraceRequest) -> Dict[str, Any]:
+    """Inspect normalized inputs and bounded activations from a real forward pass."""
+    from Web.backend.services.cnn_activation_service import build_activation_trace
+    try:
+        return build_activation_trace(req.model_dump())
+    except (FileNotFoundError, ValueError, OSError, KeyError, RuntimeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

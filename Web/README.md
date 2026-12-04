@@ -62,6 +62,10 @@ Khi xem hoặc đối chiếu CNN, chọn đúng lượt chạy, seed checkpoint
 
 Đối chiếu khung mô phỏng tính BER từ tín hiệu C trước chuẩn hóa và bit phát của chính khung đó. Dataset NPZ không lưu bit phát nên BER sau CNN hiển thị N/A; BER tham chiếu, nếu có, lấy từ metadata. Thiếu checkpoint của nhánh được chọn sẽ báo lỗi, không tạo dự đoán thay thế. Với các điều chế cho chuỗi bit khác độ dài, BER cũng hiển thị N/A.
 
+Tab **Nhận dạng CNN → Trực quan CNN** cho xem đầu vào A/B/C, các lớp CNN và xác suất theo checkpoint thật. Chế độ kiến trúc không cần checkpoint; chế độ suy luận cần lượt train và seed. Có phát/tạm dừng/từng bước, xem kích hoạt, lịch sử học và toàn màn hình. Đây là phát lại forward đã tính; không train trực tiếp và không tính BER. Hướng dẫn thao tác nằm trong [hướng dẫn sáu module](../docs/usage/HUONG_DAN_SU_DUNG.md#tab-trực-quan-cnn).
+
+API `POST /api/cnn/activation-trace` nhận chế độ, nguồn, khung, lượt train, seed, nhánh. Kích hoạt trả về có giới hạn để hiển thị; phép suy luận vẫn chạy trên toàn bộ đầu vào. Xem schema tại `/docs`.
+
 ## Kiểm thử và API
 
 Chạy toàn bộ OFDM, CNN và Web backend trong vùng dữ liệu kiểm thử riêng:

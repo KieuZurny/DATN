@@ -241,6 +241,20 @@ Khi xem lượt CNN nhiều seed, dùng **Seed của checkpoint** để chọn �
 
 Chọn nhánh có checkpoint trước khi đối chiếu. Nếu không nạp được checkpoint, Web báo lỗi. Trong chế độ dataset, BER sau CNN là N/A vì NPZ không lưu bit phát; không tái mô phỏng một khung khác để thay thế. Nhận dạng đúng điều chế không đồng nghĩa bit được khôi phục hoàn toàn.
 
+### Tab Trực quan CNN
+
+Tab này theo dõi một khung A/B/C đi qua ba CNN độc lập; không ghép ba nhánh thành đầu vào 6 kênh.
+
+1. Mở **Nhận dạng CNN → Trực quan CNN**. Chọn mô phỏng hoặc dataset và Frame ID hợp lệ.
+2. Khi chưa có checkpoint, chọn **Xem kiến trúc** rồi bấm **Xem kiến trúc và đầu vào**. Chỉ có sơ đồ baseline và tín hiệu thật, không có dự đoán giả.
+3. Để suy luận, chuyển sang **Suy luận từ checkpoint thật**, chọn lượt train và seed, bấm **Tính kết quả**. Chọn nút **Nhánh A/B/C** để xem từng mạng trên cùng khung.
+4. Dùng **Phát/Tạm dừng**, **Trước/Tiếp**, **Phát lại**, thanh bước hoặc bấm trực tiếp vào lớp. Ở bước Softmax, vùng bên phải hiển thị logits, xác suất và nhãn dự đoán. Phím ←/→ và Space hoạt động khi vùng sơ đồ có tiêu điểm; chế độ giảm chuyển động dùng từng bước.
+5. Bản đồ màu lấy mẫu tối đa 8 kênh × 48 vị trí; thống kê và suy luận dùng toàn bộ tensor. Đường nối là luồng dữ liệu, không phải trọng số. Hoạt ảnh phát lại một lượt đã tính, không phải train trực tiếp hoặc phép đo thời gian.
+6. Mở **Loss / Accuracy đã lưu** nếu checkpoint có history. Lịch sử đúng theo nhánh/seed và không chạy theo hoạt ảnh. Checkpoint cấu hình ≤ 2 epoch được ghi là chạy thử khi có metadata xác nhận.
+7. Dùng **Toàn màn hình** khi trình bày. Nếu trình duyệt chặn Fullscreen API, ứng dụng chuyển sang chế độ trình chiếu phủ cửa sổ; nhấn Esc hoặc nút thoát để quay lại. Thay nguồn/khung/mô hình/seed sẽ bỏ kết quả cũ và cần tính lại. Nhánh thiếu checkpoint hiện rõ lỗi, không dùng nhãn thật làm dự đoán thay thế.
+
+Xác suất của một khung không phải accuracy của mô hình. Tab này không tính BER và không tự huấn luyện; cần thí nghiệm đủ dữ liệu trước khi kết luận về chất lượng CNN.
+
 ## 8. Module Lịch sử & Đối chiếu
 
 ### Xem một lần chạy
