@@ -1,382 +1,335 @@
 # CHƯƠNG 2. XÂY DỰNG MÔ HÌNH CNN NHẬN DẠNG ĐIỀU CHẾ TRÊN DỮ LIỆU I/Q
 
-Trên cơ sở lý thuyết về điều chế số, tín hiệu I/Q, kênh truyền và mạng CNN 1D tại Chương 1, chương này trình bày toàn bộ quy trình xây dựng hệ thống nhận dạng điều chế tín hiệu số trong mô phỏng liên kết OFDM bằng Python. Nội dung gồm ba phần chính: xây dựng sơ đồ và quy trình hoạt động tổng thể của hệ thống (mục 2.1); chuẩn bị dữ liệu I/Q, tiền xử lý và chia tập dữ liệu (mục 2.2); thiết kế kiến trúc mạng CNN 1D, quy trình huấn luyện, suy luận và tổ chức mô phỏng (mục 2.3).
+Trên cơ sở lý thuyết về điều chế số, biểu diễn băng gốc I/Q, kênh truyền vô tuyến và mạng tích chập một chiều (CNN 1D) tại Chương 1, chương này trình bày phương pháp thiết kế và hiện thực hóa hệ thống nhận dạng điều chế tự động trong liên kết OFDM bằng ngôn ngữ Python. Toàn bộ nội dung được triển khai theo một mạch tuần tự thống nhất từ tầng vật lý đến mô hình học sâu và giao diện thực nghiệm: thiết lập sơ đồ liên kết OFDM và cơ chế trích xuất đồng bộ ba nhánh tín hiệu A, B, C (mục 2.1); xây dựng bộ ba kịch bản dữ liệu tham số hóa (`TH1`, `TH2`, `TH5`), chuẩn hóa bảo toàn hình học I/Q và phân tách tập chống rò rỉ (mục 2.2); phân tích sâu chức năng từng khối trong kiến trúc `CNN1D`, cơ chế huấn luyện xen kẽ đa kịch bản, tiêu chí chọn mô hình theo trường hợp yếu nhất cùng quy trình đánh giá – suy luận trên bộ thu mù (mục 2.3).
 
-Toàn bộ chương trình mô phỏng liên kết OFDM và huấn luyện CNN trong đồ án được thiết kế theo hướng **tham số hóa linh hoạt** (thông qua các tệp cấu hình JSON, dòng lệnh và giao diện thực nghiệm), cho phép triển khai nhiều kịch bản kiểm thử khác nhau về quy mô dữ liệu, dải SNR, mô hình kênh, kiến trúc và siêu tham số huấn luyện. Các bộ thông số định lượng trình bày trong Chương 2 là **cấu hình cơ sở (baseline) tiêu biểu** — một trong nhiều kịch bản kiểm thử của đồ án, được dùng làm mốc chuẩn thống nhất để thiết lập đường ống xử lý và đối chiếu công bằng giữa các nhánh thu; các cấu hình biến thể và mở rộng sẽ được điều chỉnh và đánh giá chi tiết trong Chương 3.
+Thay vì cố định vào một tập dữ liệu đơn lẻ, toàn bộ chuỗi mô phỏng vật lý (`ofdm/`), đường ống học sâu (`Cnn/`) và ứng dụng thực nghiệm trực quan (`Web/`) được thiết kế theo hướng **tham số hóa có kiểm soát ràng buộc**. Thiết kế này vừa bảo toàn khả năng kiểm chứng vật lý độc lập của liên kết phát – thu, vừa cho phép huấn luyện một mô hình CNN duy nhất cho mỗi nhánh học đồng thời qua nhiều độ dài cửa sổ quan sát và điều kiện nhiễu xuyên ký hiệu (ISI) khác nhau.
 
 # **2.1 Xây dựng sơ đồ và quy trình hoạt động của hệ thống nhận dạng**
 
-## **2.1.1 Mục tiêu và cấu trúc tổng thể của hệ thống**
+## **2.1.1 Mục tiêu bài toán và phạm vi thiết kế**
 
-Mục tiêu của hệ thống là sử dụng mạng nơ-ron tích chập một chiều (CNN 1D) để phân loại ba phương thức điều chế QPSK, 16QAM và 64QAM từ một cửa sổ tín hiệu băng gốc I/Q thu được trong liên kết OFDM. Hệ thống gồm ba phân hệ liên kết chặt chẽ: phân hệ mô phỏng liên kết OFDM băng gốc, phân hệ tổ chức và tiền xử lý dữ liệu I/Q, và phân hệ huấn luyện – đánh giá – suy luận CNN. Trong mỗi khung truyền, toàn bộ phần dữ liệu (payload) sử dụng thống nhất một loại điều chế, còn các khung khác nhau mang nhãn thuộc các lớp điều chế khác nhau.
+Mục tiêu cốt lõi của hệ thống là sử dụng mạng `CNN1D` để tự động phân loại phương thức điều chế của phần dữ liệu (payload) thuộc ba lớp QPSK, 16QAM và 64QAM trực tiếp từ một cửa sổ mẫu phức băng gốc I/Q thu được trong hệ thống OFDM. Trong mỗi khung truyền, các sóng mang con của phần payload sử dụng chung một sơ đồ điều chế, trong khi các khung khác nhau có thể mang điều chế khác nhau và chịu tác động của các điều kiện kênh, mức tỷ số tín hiệu trên nhiễu (SNR) cũng như độ dài vùng quan sát khác nhau.
 
-Ở giai đoạn khảo sát cơ sở, máy thu được giả định biết trước cấu trúc khung OFDM, kích thước FFT, độ dài tiền tố vòng (CP) và chuỗi tham chiếu (preamble), đồng thời điểm bắt đầu khung đã được căn chỉnh chính xác. Thông tin chưa biết đối với mạng CNN là phương thức điều chế của phần dữ liệu payload. Bài toán vì vậy có hỗ trợ đồng bộ khung cơ bản và tập trung làm rõ ảnh hưởng của vị trí quan sát tín hiệu, kênh truyền và mức nhiễu đến khả năng nhận dạng điều chế. Phạm vi và các giả định thiết kế được tóm tắt tại Bảng 2.1.
+Để cô lập rõ ảnh hưởng của vị trí trích xuất tín hiệu, độ dài quan sát và méo kênh đa đường đối với năng lực biểu diễn của CNN, máy thu ở giai đoạn này được giả định đã đồng bộ đúng thời điểm bắt đầu khung, biết cấu trúc tham số OFDM ($N_{\text{FFT}}$, $N_{\text{CP}}$, số ký hiệu payload $N_{\text{sym}}$) và biết chuỗi tham chiếu đầu khung (preamble) phục vụ ước lượng kênh. Thành phần duy nhất máy thu chưa biết là bậc điều chế của payload — thông tin mà bộ thu truyền thống bắt buộc phải được báo hiệu trước mới có thể giải ánh xạ bit đúng. Các quy ước biên của bài toán được xác lập tại Bảng 2.1.
 
-*Bảng 2.1 Phạm vi và các giả định của phương án thiết kế*
+*Bảng 2.1 Phạm vi bài toán và các giả định thiết kế hệ thống*
 
-| **Nội dung** | **Quy ước thiết kế** | **Trạng thái** |
+| **Khía cạnh thiết kế** | **Quy ước trong hệ thống** | **Ý nghĩa đối với mô hình hóa** |
 | --- | --- | --- |
-| Tập lớp đầu ra | QPSK (0), 16QAM (1), 64QAM (2) | Phạm vi đề tài |
-| Vị trí quan sát tín hiệu | Nhánh A (trước FFT); Nhánh B (sau FFT); Nhánh C (sau cân bằng) | Phạm vi khảo sát |
-| Đồng bộ và cấu trúc khung | Biết ranh giới khung, cấu trúc OFDM và preamble cố định | Giả định cơ sở |
-| Điều kiện kênh truyền | AWGN và Rayleigh đa đường có cộng nhiễu AWGN | Đã triển khai trong chuỗi `ofdm/` |
-| Cấu hình thông số | Tham số hóa qua JSON (cấu hình cơ sở nêu tại mục 2.2 và 2.3) | Hỗ trợ nhiều kịch bản kiểm thử |
+| Tập lớp phân loại ($K = 3$) | `QPSK` ($0$), `16QAM` ($1$), `64QAM` ($2$) | Phân loại tập đóng (closed-set), thống nhất chỉ số lớp ở mọi kịch bản |
+| Vị trí quan sát phía thu | Nhánh A (trước FFT), Nhánh B (sau FFT), Nhánh C (sau cân bằng) | Đối chiếu trực tiếp đánh đổi giữa độ phức tạp DSP và độ tách lớp của CNN |
+| Giả định đồng bộ & tham chiếu | Đồng bộ khung lý tưởng ($\text{CFO} = 0$); 1 ký hiệu preamble BPSK cố định | Preamble dùng chung cho cả 3 lớp nên hỗ trợ ước lượng kênh mà không rò rỉ nhãn |
+| Mô hình kênh & kịch bản vật lý | Kênh AWGN và Rayleigh đa đường; hỗ trợ cả chế độ không ISI và có ISI | Đánh giá độ bền vững của CNN khi thay đổi cửa sổ quan sát $L$ và độ dài CP |
 
-Liên kết được mô phỏng hoàn toàn bằng tín hiệu phức ở miền băng gốc. Phần preamble được thiết kế cố định và dùng chung cho cả ba lớp điều chế nhằm hỗ trợ ước lượng kênh mà không làm rò rỉ thông tin nhãn payload. Đầu ra của mô hình thuộc tập đóng gồm ba lớp đã định nghĩa; bài toán chưa bao gồm nhận diện lớp ngoài tập (open-set) hay lựa chọn phương án điều chế và mã hóa kênh (MCS).
+## **2.1.2 Sơ đồ khối liên kết OFDM và quan hệ tham số vật lý**
 
-## **2.1.2 Sơ đồ khối mô phỏng liên kết OFDM**
+Sơ đồ tổng thể của hệ thống (Hình 2.1) kết hợp chuỗi phát – kênh truyền – thu OFDM băng gốc [4] với ba điểm trích xuất tín hiệu đồng bộ đưa vào ba mô hình CNN độc lập tương ứng với nhánh A, nhánh B và nhánh C.
 
-Sơ đồ tổng thể của hệ thống (Hình 2.1) được xây dựng từ chuỗi phát – kênh truyền – thu OFDM cơ bản [4], kết hợp với ba nhánh trích xuất dữ liệu độc lập phục vụ nhận dạng bằng CNN.
+![Hình 2.1 Sơ đồ bộ phát OFDM, kênh truyền và bộ thu với ba nhánh CNN A, B, C. Tham chiếu đã biết được đưa vào khối ước lượng và cân bằng kênh.](../figures/Hinh_2_1.png)
 
-![Hình 2.1 Sơ đồ bộ phát OFDM, kênh truyền và bộ thu với ba nhánh CNN A, B, C. Tham chiếu đã biết được đưa vào khối ước lượng và cân bằng kênh.](data:image/png;base64...)
+*Hình 2.1 Sơ đồ hệ thống nhận dạng tại ba vị trí thu. Liên kết OFDM tham khảo [4]; cơ chế trích xuất đồng bộ ba nhánh và mô hình CNN do nhóm thực hiện thiết kế.*
 
-*Hình 2.1 Sơ đồ hệ thống nhận dạng tại ba vị trí thu. Liên kết OFDM tham khảo [4]; các nhánh trích xuất dữ liệu và mô hình CNN do nhóm thực hiện thiết kế.*
+Trong mã nguồn gói `ofdm/`, hành vi vật lý của toàn liên kết không bị gán cứng mà được điều khiển thông qua mối liên hệ toán học giữa nhóm tham số cấu trúc khung trong lớp `OFDMConfig` (`ofdm/config.py`):
 
-Luồng xử lý tín hiệu trong một khung truyền diễn ra như sau:
+- **Quan hệ cấu trúc khung và độ dài cửa sổ quan sát:** Mỗi khung phát gồm 1 ký hiệu preamble ghép nối tiếp với $N_{\text{sym}}$ ký hiệu payload (`num_payload_symbols`), mỗi ký hiệu có $N_{\text{FFT}}$ sóng mang con (`nfft`) và gắn tiền tố vòng độ dài $N_{\text{CP}}$ mẫu (`cp_length`). Tổng số mẫu miền thời gian của khung phát là $(1 + N_{\text{sym}})(N_{\text{FFT}} + N_{\text{CP}})$, nhưng sau khi tách bỏ tiền tố vòng và ký hiệu tham chiếu ở phía thu, số mẫu phức hữu ích mang thông tin điều chế đưa vào cửa sổ phân loại của cả ba nhánh luôn thỏa mãn ràng buộc bất biến:
 
-- **Bộ phát OFDM:** Chuỗi bit payload ngẫu nhiên được ánh xạ thành các ký hiệu điều chế (QPSK, 16QAM hoặc 64QAM) đã chuẩn hóa năng lượng ký hiệu trung bình bằng 1 và phân bố lên toàn bộ các sóng mang con. Một ký hiệu OFDM tham chiếu (preamble BPSK cố định, sinh từ hạt giống xác định và dùng chung cho mọi lớp) được ghép trước các ký hiệu payload. Từng ký hiệu OFDM trải qua biến đổi IFFT trực chuẩn (`norm="ortho"`) và chèn tiền tố vòng CP để tạo khung phát hoàn chỉnh [4].
-- **Kênh truyền:** Chuỗi mô phỏng hỗ trợ kênh AWGN và kênh Rayleigh đa đường có cộng nhiễu AWGN. Trong cấu hình cơ sở, kênh Rayleigh gồm nhiều tap có hồ sơ công suất đều, hệ số kênh giữ bất biến trong suốt một khung và được sinh độc lập giữa các khung, với độ dài CP lớn hơn độ trễ lớn nhất của kênh nhằm tránh nhiễu liên ký hiệu (ISI). Mô hình giả định đồng bộ thời gian lý tưởng, sai lệch tần số sóng mang ($\text{CFO} = 0$) và sai lệch tần số lấy mẫu ($\text{SFO} = 0$).
-- **Bộ thu OFDM và tách dữ liệu cho CNN:** Khung thu đã căn chỉnh được tách riêng từng ký hiệu và loại bỏ CP. Phần preamble chỉ được đưa vào khối ước lượng kênh bằng phương pháp bình phương tối thiểu (LS) và phục vụ cân bằng kênh Zero-Forcing (ZF) có điều hòa với hệ số $\varepsilon_{\text{ZF}}$ cho nhánh C; preamble và CP hoàn toàn bị loại khỏi cửa sổ đầu vào của CNN. Đáp ứng kênh thật, chuỗi bit phát và nhãn điều chế chỉ được lưu ở luồng chẩn đoán bên ngoài, tuyệt đối không đưa vào nhánh tạo đầu vào cho CNN.
+$$L = N_{\text{FFT}} \cdot N_{\text{sym}} \tag{2.1}$$
 
-## **2.1.3 Bố trí ba nhánh lấy dữ liệu cho CNN**
+- **Quan hệ giữa độ trễ đa đường, tiền tố vòng và nhiễu xuyên ký hiệu (ISI):** Trên kênh Rayleigh đa đường gồm $N_{\text{tap}}$ vạch trễ rời rạc (`num_taps`, trải từ mẫu trễ $0$ đến $N_{\text{tap}} - 1$), phép tích chập tuyến tính với kênh chỉ biến đổi trọn vẹn thành tích chập vòng trên từng ký hiệu OFDM khi $N_{\text{CP}} \ge N_{\text{tap}} - 1$. Khi $N_{\text{CP}} < N_{\text{tap}} - 1$, đuôi đáp ứng xung của ký hiệu đứng trước tràn vào vùng lấy mẫu FFT của ký hiệu kế tiếp gây ra đồng thời nhiễu liên ký hiệu (ISI) và mất trực giao giữa các sóng mang con (ICI). Trong `OFDMConfig.validate()`, mối quan hệ này được kiểm soát tường minh bằng cờ `allow_isi`: mặc định hệ thống chặn mọi cấu hình vi phạm $N_{\text{CP}} < N_{\text{tap}} - 1$ để bảo vệ tính đúng đắn vật lý, và chỉ cho phép tạo kênh có ISI khi người dùng chủ đích bật `allow_isi = True` phục vụ kịch bản kiểm thử khắc nghiệt.
+- **Bảo toàn công suất qua phép biến đổi trực chuẩn và định nghĩa SNR danh định:** Các chòm sao QPSK, 16QAM, 64QAM và chuỗi preamble BPSK (`preamble_seed = 42`) trong `ofdm/modulation.py` và `ofdm/transmitter.py` đều được chuẩn hóa về công suất ký hiệu trung bình bằng đơn vị ($\mathbb{E}[|X[k]|^2] = 1$). Kết hợp với cặp biến đổi IFFT/FFT trực chuẩn (`fft_norm = "ortho"`), công suất mẫu phát trung bình ở miền thời gian được giữ nguyên tại mức tham chiếu $P = 1$. Từ đó, tại mức SNR danh định $s$ (dB), hàm `add_awgn_noise` (`ofdm/channel.py`) xác định phương sai nhiễu phức $\sigma_w^2$ và sinh nhiễu Gauss phức đối xứng tâm theo công thức (2.2):
 
-Trên cùng một khung thu (cùng hiện thực payload, cùng đáp ứng kênh và cùng mẫu nhiễu), hệ thống trích xuất đồng bộ ba biểu diễn I/Q tại ba vị trí xử lý khác nhau, tóm tắt tại Bảng 2.2:
+$$\sigma_{w}^{2} = P \cdot 10^{-s/10}, \qquad w[n] = \sqrt{\frac{\sigma_{w}^{2}}{2}}\left(z_{I}[n] + j z_{Q}[n]\right), \quad z_I[n], z_Q[n] \sim \mathcal{N}(0, 1) \tag{2.2}$$
 
-- **Nhánh A (sau bỏ CP, trước FFT):** Đầu vào là chuỗi mẫu phức miền thời gian của phần hữu ích payload. Đây là dạng sóng OFDM tổng hợp từ toàn bộ các sóng mang con nên không tương ứng trực tiếp từng điểm với chòm sao QPSK/QAM. Khi triển khai suy luận riêng cho nhánh A, chuỗi xử lý không cần bước FFT hay cân bằng kênh, chỉ cần tách đúng ranh giới payload và loại bỏ CP.
-- **Nhánh B (sau FFT, trước cân bằng kênh):** Đầu vào là các giá trị phức trên các sóng mang con sau biến đổi FFT trực chuẩn, khi tác động của đáp ứng kênh $H[k]$ vẫn còn hiện diện. Trong cấu hình cơ sở, toàn bộ các bin FFT của payload đều mang dữ liệu (chưa chèn pilot phân tán, chưa đặt guard band hoặc triệt sóng mang DC), được nối liên tiếp theo thứ tự ký hiệu OFDM và theo chỉ số FFT gốc (không áp dụng `fftshift`).
-- **Nhánh C (sau cân bằng kênh):** Đầu vào là các ký hiệu miền tần số sau khi bù kênh bằng ước lượng LS từ preamble và bộ cân bằng ZF có điều hòa. Nhánh C sử dụng thêm bước xử lý tín hiệu và thông tin preamble so với nhánh A và B. Do vẫn chịu sai số ước lượng kênh và khuếch đại nhiễu ở các sóng mang suy hao sâu, hiệu năng thực tế giữa ba nhánh A, B và C được đánh giá khách quan bằng thực nghiệm thay vì giả định trước.
+Đối với kênh Rayleigh (`generate_rayleigh_taps`), mỗi vạch trễ được sinh độc lập theo phân bố Gauss phức $\mathcal{CN}(0, 1/N_{\text{tap}})$ sao cho tổng công suất kỳ vọng của kênh bằng $1$ nhưng không ép chuẩn hóa công suất tức thời từng khung, giữ đúng bản chất thăng giáng công suất thu thực tế [6], [7].
 
-*Bảng 2.2 Đối chiếu ba nhánh trích xuất dữ liệu nhận dạng*
+## **2.1.3 Bản chất tín hiệu tại ba nhánh A, B, C và hiện thực trong mã nguồn**
 
-| **Nhánh** | **Miền biểu diễn I/Q** | **Các bước xử lý trước CNN** | **Thông tin phía thu cần biết** |
+Điểm cốt lõi trong thiết kế bộ thu (`ofdm/receiver.py`) là từ cùng một tín hiệu thu miền thời gian `rx_signal` (cùng chuỗi bit phát, cùng đáp ứng kênh tức thời và cùng mẫu nhiễu cộng), hàm `process_rx_frame` trích xuất đồng thời ba chuỗi phức thô `raw_A`, `raw_B`, `raw_C` có cùng độ dài $L$ tương ứng với ba mức độ can thiệp xử lý tín hiệu số (DSP) khác nhau:
+
+```python
+# Trích lược luồng tách 3 nhánh đồng bộ trong ofdm/receiver.py (process_rx_frame)
+preamble_time, payload_time = disassemble_frame(rx_signal, nfft, cp_length, num_payload_symbols)
+raw_A = payload_time.reshape(-1)                          # Nhánh A: miền thời gian sau bỏ CP (L mẫu)
+
+y_preamble_freq = ofdm_demodulate(preamble_time, norm=norm)
+y_payload_freq = ofdm_demodulate(payload_time, norm=norm)
+raw_B = y_payload_freq.reshape(-1)                        # Nhánh B: miền tần số sau FFT, chưa bù kênh
+
+h_hat = estimate_channel_ls(y_preamble_freq, known_preamble_freq)
+x_hat_payload = equalize_zf(y_payload_freq, h_hat, zf_epsilon=zf_epsilon)
+raw_C = x_hat_payload.reshape(-1)                         # Nhánh C: miền tần số sau ước lượng LS & cân bằng ZF
+```
+
+Sự khác biệt về cấu trúc thống kê mà mạng CNN phải học trên ba nhánh này được đối chiếu tại Bảng 2.2 và phân tích cụ thể như sau:
+
+- **Nhánh A — Tín hiệu miền thời gian sau bỏ CP (`raw_A`):** Hàm `disassemble_frame` cắt bỏ phần đuôi tích chập dư của kênh đa đường, loại bỏ toàn bộ ký hiệu preamble đầu khung và các đoạn CP, chỉ nối liên tiếp các đoạn hữu ích dài $N_{\text{FFT}}$ của $N_{\text{sym}}$ ký hiệu payload. Do mỗi mẫu miền thời gian là tổ hợp tuyến tính IFFT của $N_{\text{FFT}} = 64$ sóng mang con độc lập, theo định lý giới hạn trung tâm, biên độ phức của nhánh A tiến gần phân bố Gauss đối với cả QPSK, 16QAM và 64QAM, hoàn toàn không tạo thành các cụm điểm chòm sao tách rời trên mặt phẳng phức. Khi suy luận thực tế bằng nhánh A, máy thu tiết kiệm được toàn bộ chi phí tính FFT, ước lượng kênh và cân bằng kênh, nhưng mạng CNN buộc phải khai thác các đặc trưng tương quan cục bộ tinh vi dọc trục thời gian.
+- **Nhánh B — Tín hiệu miền tần số trước cân bằng (`raw_B`):** Hàm `ofdm_demodulate` áp dụng biến đổi `np.fft.fft(..., norm="ortho")` chuyển từng ký hiệu payload về miền sóng mang con (giữ nguyên thứ tự chỉ số FFT tự nhiên $0 \dots N_{\text{FFT}}-1$). Khi không có ISI, mỗi sóng mang con có dạng $Y_m[k] = H[k] X_m[k] + W_m[k]$: trên kênh AWGN ($H[k] = 1$), cấu trúc chòm sao lộ diện trực tiếp; nhưng trên kênh Rayleigh chọn lọc tần số, đáp ứng phức $H[k]$ làm xoay pha và co giãn biên độ biến thiên liên tục giữa các sóng mang con. Do các bin tần số lân cận có tương quan kênh cao (vì $N_{\text{tap}} \ll N_{\text{FFT}}$), các bộ lọc tích chập cục bộ của CNN trên nhánh B phải tự học cách phân tách hình thái chòm sao khỏi biến thiên trơn của $H[k]$ mà không cần preamble.
+- **Nhánh C — Tín hiệu miền tần số sau ước lượng LS và cân bằng ZF có điều hòa (`raw_C`):** Máy thu giải điều chế thêm ký hiệu preamble để ước lượng đáp ứng kênh bằng bình phương tối thiểu $\hat{H}_{\text{LS}}[k] = Y_{\text{pre}}[k] / X_{\text{pre}}[k]$ (`estimate_channel_ls`), sau đó khôi phục các sóng mang payload qua bộ cân bằng Zero-Forcing có điều hòa (`equalize_zf`) theo công thức (2.3):
+
+$$\hat{X}_m[k] = Y_m[k] \cdot \frac{\hat{H}_{\text{LS}}^{*}[k]}{\left|\hat{H}_{\text{LS}}[k]\right|^{2} + \varepsilon_{\text{ZF}}} \tag{2.3}$$
+
+Hệ số điều hòa $\varepsilon_{\text{ZF}} = 10^{-6}$ (`zf_epsilon`) liên kết trực tiếp với độ ổn định số học ở các hố suy hao sâu ($|\hat{H}_{\text{LS}}[k]| \to 0$): nếu không có $\varepsilon_{\text{ZF}}$, phép chia trực tiếp sẽ phóng đại cực đại nhiễu cộng tại sóng mang suy hao; ngược lại, nhờ thành phần điều hòa ở mẫu số, nhánh C khôi phục lại lưới điểm đồng tâm của QPSK/16QAM/64QAM ở vùng SNR trung bình – cao, đổi lại vẫn chịu nhiễu ước lượng kênh từ preamble ở vùng SNR thấp hoặc méo dư khi xuất hiện ISI.
+
+*Bảng 2.2 Đối chiếu đặc trưng vật lý và yêu cầu xử lý trước CNN của ba nhánh thu*
+
+| **Nhánh** | **Không gian biểu diễn** | **Cấu trúc tín hiệu đưa vào CNN** | **Chi phí DSP & tri thức cần biết trước CNN** |
 | --- | --- | --- | --- |
-| A | Miền thời gian (dạng sóng tổng hợp) | Tách khung, bỏ CP, giữ phần payload | Ranh giới khung, kích thước FFT/CP, số ký hiệu payload |
-| B | Miền tần số (chưa bù kênh) | Các bước của A + FFT trực chuẩn + nối các bin payload | Quy ước thứ tự ký hiệu và chỉ số FFT |
-| C | Miền tần số (đã cân bằng kênh) | Các bước của B + ước lượng LS + cân bằng ZF có điều hòa | Bổ sung chuỗi preamble đã biết |
+| **A** | Miền thời gian | Dạng sóng tổng hợp đa sóng mang (gần Gauss, ẩn cấu trúc chòm sao) | Thấp nhất: chỉ tách khung và bỏ CP; không cần FFT hay preamble |
+| **B** | Miền tần số (trước bù kênh) | Ký hiệu chòm sao bị xoắn pha và co giãn biên độ theo $H[k]$ | Trung bình: thêm 1 phép FFT trên các ký hiệu payload; không cần preamble |
+| **C** | Miền tần số (sau LS + ZF) | Ký hiệu đã khử xoay pha kênh nhưng chịu nhiễu ước lượng & khuếch đại nhiễu | Cao nhất: thêm FFT preamble, ước lượng LS và nhân trọng số cân bằng ZF |
 
-Để bảo đảm so sánh công bằng, ba biểu diễn A, B và C luôn được ghép cặp trên cùng một `frame_id` (cùng khung phát, kênh và nhiễu) và quan sát cùng vùng payload tương ứng. Ba mô hình CNN của ba nhánh sử dụng cùng kiến trúc, cùng khởi tạo trọng số ban đầu trong từng seed và cùng chính sách huấn luyện, nhưng được huấn luyện hoàn toàn độc lập với bộ trọng số riêng.
+Trong hàm `simulate_single_frame` (`ofdm/dataset.py`), các đại lượng phục vụ kiểm chứng vật lý như đáp ứng kênh thật $H_{\text{true}}[k]$, sai số bình phương trung bình chuẩn hóa (`channel_nmse`), biên độ vector lỗi (`evm_B`, `evm_C`) và tỷ lệ lỗi bit giải điều chế cứng nhánh C khi biết trước điều chế thật (`ber_C`, tức *oracle BER*) được tách riêng vào từ điển siêu dữ liệu chẩn đoán. Toàn bộ thông tin này tuyệt đối không đi vào đường tạo tensor A, B, C của mạng CNN, bảo đảm tính khách quan hoàn toàn cho bài toán nhận dạng mù.
 
-## **2.1.4 Quy trình hoạt động của hệ thống nhận dạng**
+## **2.1.4 Quy trình vận hành hai giai đoạn của hệ thống**
 
-Hệ thống vận hành theo hai giai đoạn tách biệt: giai đoạn chuẩn bị dữ liệu – huấn luyện (Hình 2.2) và giai đoạn suy luận – đánh giá trên dữ liệu mới (Hình 2.3).
+Toàn bộ hệ thống vận hành theo hai pha độc lập giữa huấn luyện – tuyển chọn mô hình (Hình 2.2) và suy luận – kiểm thử đóng băng (Hình 2.3).
 
-![Hình 2.2 Lưu đồ sinh dữ liệu theo khung, chia ba tập train/validation/test, huấn luyện ba CNN độc lập, chọn checkpoint theo validation và đánh giá cuối trên tập test.](data:image/png;base64...)
+![Hình 2.2 Lưu đồ sinh dữ liệu theo khung, chia ba tập train/validation/test, huấn luyện ba CNN độc lập, chọn checkpoint theo validation và đánh giá cuối trên tập test.](../figures/Hinh_2_2.png)
 
 *Hình 2.2 Quy trình chuẩn bị dữ liệu và huấn luyện mô hình cho ba nhánh A, B, C. Nguyên tắc tách tập và tối ưu tham khảo [14], [16].*
 
-**Giai đoạn chuẩn bị dữ liệu và huấn luyện:**
+Ở **pha chuẩn bị dữ liệu và huấn luyện**, người dùng khởi tạo một lần các bộ dữ liệu tương ứng với những kịch bản vật lý cần khảo sát (mỗi bộ đều chứa sẵn ba biểu diễn A, B, C ghép cặp theo `frame_id` và đã chia tách rạch ròi ba tập `train`, `validation`, `test`). Khi huấn luyện một nhánh (A, B hoặc C), hệ thống khởi tạo một mạng `CNN1D` duy nhất cho nhánh đó, nạp xen kẽ từng lô (mini-batch) từ các kịch bản dữ liệu để cập nhật chung bộ trọng số, sau đó đánh giá riêng trên từng tập `validation` cuối mỗi epoch nhằm lưu lại checkpoint `best.pt` có hiệu năng trường hợp yếu nhất cao nhất.
 
-- Bộ phát mô phỏng sinh payload ngẫu nhiên độc lập cho từng khung, gắn mã định danh duy nhất `frame_id` và nhãn điều chế tương ứng. Ba cửa sổ A, B và C trích từ cùng khung thu kế thừa chung `frame_id`, nhãn và mã tập chia (`split`).
-- Trong từng tổ hợp điều kiện `(điều chế, loại kênh, SNR)`, các khung được xáo trộn ngẫu nhiên và phân bổ vào ba tập `train`, `validation`, `test` theo tỷ lệ mục tiêu (mặc định 70/15/15). Khi cần mở rộng sang kịch bản tái sử dụng payload gốc qua nhiều điều kiện, hệ thống áp dụng kiểm tra khóa nhóm (`parent_frame_id` hoặc `realization_id`) để bảo đảm toàn bộ biến thể cùng nguồn nằm trong cùng một tập [16].
-- Với từng nhánh A, B, C, mạng CNN được huấn luyện độc lập trên tập `train` bằng hàm mất mát và lan truyền ngược [14]. Tập `validation` được sử dụng sau mỗi epoch để theo dõi quá khớp, lưu trạng thái mô hình tốt nhất (`best.pt`) và kiểm tra điều kiện dừng sớm. Tập `test` được giữ độc lập hoàn toàn cho bước đánh giá cuối cùng sau khi đã cố định mô hình [16].
-
-**Giai đoạn suy luận và đánh giá:**
-
-![Hình 2.3 Lưu đồ suy luận từ khung thu mới qua xử lý theo nhánh, tiền xử lý I/Q, mạng CNN đã nạp trọng số đến nhãn điều chế dự đoán.](data:image/png;base64...)
+![Hình 2.3 Lưu đồ suy luận từ khung thu mới qua xử lý theo nhánh, tiền xử lý I/Q, mạng CNN đã nạp trọng số đến nhãn điều chế dự đoán.](../figures/Hinh_2_3.png)
 
 *Hình 2.3 Quy trình suy luận trên dữ liệu mới. Cách thiết lập chế độ đánh giá đối chiếu với [14].*
 
-- Đối với khung tín hiệu thu mới, hệ thống thực hiện chuỗi xử lý tín hiệu đúng với nhánh được chọn (A, B hoặc C), chuẩn hóa cửa sổ I/Q nhất quán với quy tắc đã lưu trong checkpoint, sau đó đưa tensor vào mô hình CNN tương ứng.
-- Trong quá trình suy luận, mô hình chuyển sang chế độ đánh giá (`eval`) để cố định hành vi của các tầng như Dropout (và BatchNorm nếu có ở biến thể mở rộng), đồng thời tắt theo dõi gradient [14]. Nhãn thật (nếu có trong mô phỏng) không tham gia vào đường suy luận mà chỉ dùng để đối chiếu sau khi đã có dự đoán.
-- Các kết quả dự đoán được lưu theo `frame_id`, nhánh thu, loại kênh và mức SNR để tổng hợp các chỉ số đánh giá (Accuracy, Macro-F1, ma trận nhầm lẫn và đường cong theo SNR). Chỉ số `ber_C` ghi trong siêu dữ liệu của bộ sinh dữ liệu được tính bằng bộ giải điều chế nhánh C khi biết trước loại điều chế phát (oracle BER), đóng vai trò kiểm chứng liên kết vật lý và được phân biệt rõ với Accuracy nhận dạng của CNN.
+Ở **pha đánh giá và suy luận**, bộ trọng số trong ba tệp `best.pt` (của ba nhánh A, B, C) được đóng băng hoàn toàn (`model.eval()`, tắt gradient [14]) để kiểm thử chéo trên tất cả các tập `test` độc lập, đồng thời phục vụ nhận dạng từng khung thu mới hoặc ghép nối vào bộ thu mù hoàn chỉnh để tự động chọn bộ giải điều chế khôi phục chuỗi bit.
 
-# **2.2 Chuẩn bị dữ liệu I/Q, tiền xử lý và chia tập dữ liệu**
+# **2.2 Thiết kế kịch bản dữ liệu, tiền xử lý I/Q và phân tách tập**
 
-Tiếp nối cấu trúc tại mục 2.1, mục này trình bày quy trình sinh dữ liệu OFDM, định dạng mẫu I/Q, chuẩn hóa RMS, chia tập và cơ chế kiểm tra tính toàn vẹn bộ dữ liệu trong mô-đun `ofdm/`. Vì đồ án hỗ trợ chạy nhiều cấu hình kiểm thử khác nhau (về số khung, dải SNR, số sóng mang hay mô hình kênh), các bảng thông số dưới đây trình bày **cấu hình cơ sở chuẩn** trong `ofdm/configs/ofdm_baseline.json` làm mốc tham chiếu chung; các cấu hình thử nghiệm mở rộng sẽ được ghi nhận cụ thể theo tệp siêu dữ liệu từng thí nghiệm ở Chương 3.
+Tiếp nối cơ chế trích xuất tín hiệu ở mục 2.1, mục này trình bày cách tham số hóa các kịch bản dữ liệu nghiên cứu, phương pháp chuyển đổi – chuẩn hóa cửa sổ I/Q thành tensor đầu vào cho CNN, và cơ chế chia tập đảm bảo tính toàn vẹn toán học trong gói `ofdm/` và giao diện quản lý dữ liệu.
 
-## **2.2.1 Sinh dữ liệu mô phỏng và gán nhãn điều chế**
+## **2.2.1 Ba kịch bản cấu hình mẫu (`TH1`, `TH2`, `TH5`) và khả năng tùy biến**
 
-Nguồn dữ liệu là liên kết OFDM băng gốc do nhóm xây dựng trong gói `ofdm/`. Với mỗi lớp điều chế trong tập `["QPSK", "16QAM", "64QAM"]`, bộ phát sinh số lượng bit ngẫu nhiên tương ứng bậc điều chế (2, 4 hoặc 6 bit/ký hiệu) sao cho cả ba lớp đều tạo cùng số lượng ký hiệu điều chế và cùng thời lượng khung. Bảng 2.3 tóm tắt các thông số của cấu hình cơ sở trong `ofdm/configs/ofdm_baseline.json`.
+Để đánh giá toàn diện mô hình CNN không chỉ ở điều kiện lý tưởng mà cả khi thay đổi độ dài quan sát và khi vi phạm điều kiện bảo vệ tiền tố vòng, hệ thống xây dựng ba kịch bản cấu hình mẫu có thể tinh chỉnh trực tiếp tham số hoặc mở rộng sang cấu hình tùy chỉnh (triển khai đồng bộ giữa `ofdm/config.py` và màn hình Tạo tập dữ liệu `DatasetPage.tsx`), tổng hợp tại Bảng 2.3.
 
-*Bảng 2.3 Cấu hình cơ sở của chuỗi mô phỏng OFDM và tổ chức dữ liệu (`ofdm/configs/ofdm_baseline.json`)*
+*Bảng 2.3 Ba kịch bản dữ liệu trọng tâm và mối liên hệ giữa các tham số cấu hình*
 
-| **Thành phần** | **Giá trị cấu hình cơ sở** | **Ý nghĩa** |
-| --- | --- | --- |
-| Tập lớp và ánh xạ nhãn | `QPSK = 0`, `16QAM = 1`, `64QAM = 2` | Thống nhất cho cả ba nhánh A, B, C |
-| Kích thước FFT và CP | $N_{\text{FFT}} = 64$; $N_{\text{CP}} = 16$ mẫu | 80 mẫu/ký hiệu OFDM; chuẩn `norm="ortho"` |
-| Payload mỗi khung | 2 ký hiệu OFDM; dùng đủ 64 sóng mang | $L = 128$ điểm phức mỗi cửa sổ |
-| Preamble tham chiếu | 1 ký hiệu OFDM BPSK cố định (`preamble_seed = 42`) | Độc lập với nhãn payload, đặt ở đầu khung |
-| Cấu trúc sóng mang | Không đặt DC rỗng, guard band hoặc pilot trong payload | Mô hình cơ sở đơn giản hóa |
-| Mô hình kênh | AWGN và Rayleigh đa đường kèm AWGN | Ghép cặp A/B/C trên cùng khung thu |
-| Tham số kênh Rayleigh | 8 tap ở độ trễ $0 \dots 7$ mẫu; PDP đều; tĩnh trong 1 khung | $N_{\text{CP}} = 16 > 7$ nên không phát sinh ISI |
-| Dải SNR | Đầy đủ: 16 mức từ $-10$ đến $20\text{ dB}$ (bước $2\text{ dB}$); Demo: $0, 10, 20\text{ dB}$ | Lựa chọn theo chế độ sinh `full` hoặc `demo` |
-| Hệ số điều hòa & chuẩn hóa | $\varepsilon_{\text{ZF}} = 10^{-6}$; $\varepsilon_{\text{norm}} = 10^{-12}$ | Ổn định bộ cân bằng ZF và phép chuẩn hóa RMS |
-| Seed gốc và tỷ lệ chia | `seed = 2026`; `train / val / test = 70% / 15% / 15%` | Tái lập kết quả qua 4 luồng `SeedSequence` |
-
-Các chòm sao QPSK, 16QAM và 64QAM đều được chuẩn hóa về năng lượng ký hiệu trung bình lý thuyết bằng 1. Khi kết hợp biến đổi IFFT/FFT trực chuẩn (`norm="ortho"`) và toàn bộ 64 sóng mang hoạt động, công suất mẫu phát tham chiếu bằng $P = 1$. Khi điều chỉnh số sóng mang hoạt động, độ dài FFT hoặc số ký hiệu payload ở các kịch bản kiểm thử khác, hệ thống tự động kiểm tra ràng buộc nhất quán giữa $L = N_{\text{FFT}} \times N_{\text{sym}}$ và điều kiện chống ISI ($N_{\text{CP}} \ge N_{\text{tap}} - 1$).
-
-**Quy ước kênh và SNR.** Giá trị SNR lưu trong dữ liệu là mức **SNR danh định** tính theo công suất mẫu phát tham chiếu $P$, được phân biệt rõ với SNR thu tức thời của từng hiện thực fading cũng như tỷ số $E_b/N_0$ [6]. Với công suất tham chiếu $P$ và mức SNR danh định $s$ (dB), phương sai tổng của nhiễu phức $\sigma_w^2$ và mẫu nhiễu phức $w[n]$ được tạo theo công thức (2.1) và (2.2):
-
-$$\sigma_{w}^{2} = P \cdot 10^{-s/10} \tag{2.1}$$
-
-$$w[n] = \sqrt{\frac{\sigma_{w}^{2}}{2}}\left(z_{I}[n] + j z_{Q}[n]\right) \tag{2.2}$$
-
-trong đó $z_I[n], z_Q[n] \sim \mathcal{N}(0, 1)$ độc lập nhau, do đó mỗi thành phần thực và ảo có phương sai $\sigma_w^2 / 2$. Đối với kênh Rayleigh cơ sở gồm 8 tap có hồ sơ công suất đều (PDP đều), mỗi tap có công suất kỳ vọng bằng $1/8$ và tổng công suất kỳ vọng của kênh bằng 1; biên độ mỗi tap tuân theo phân bố Rayleigh [7]. Các hiện thực kênh không bị ép chuẩn hóa về cùng độ lợi tức thời, nên `snr_measured_db` đo trên từng khung có thể dao động quanh `snr_nominal_db` và được lưu riêng trong siêu dữ liệu chẩn đoán.
-
-![Hình 2.4 Quy trình sinh payload có nhãn cho từng khung, truyền qua kênh và nhiễu, trích xuất đồng bộ ba nhánh A, B, C và gán mã chia tập.](data:image/png;base64...)
-
-*Hình 2.4 Quy trình tạo dữ liệu ghép cặp A/B/C theo từng `frame_id`. Ba biểu diễn kế thừa cùng nhãn điều chế và cùng mã chia tập.*
-
-Hình 2.4 minh họa luồng tạo dữ liệu ghép cặp A/B/C. Từ hạt giống gốc (`seed = 2026` ở cấu hình cơ sở), bộ sinh tách thành bốn luồng ngẫu nhiên độc lập bằng `numpy.random.SeedSequence` cho việc tạo bit payload, tạo đáp ứng kênh, tạo nhiễu AWGN và chia tập dữ liệu, bảo đảm tính tái lập hoàn toàn khi lưu kèm cấu hình.
-
-## **2.2.2 Cấu trúc mẫu dữ liệu và thông tin đi kèm**
-
-Mỗi mẫu dữ liệu là một cửa sổ gồm $L$ điểm phức của phần payload (với cấu hình cơ sở, $L = 2 \times 64 = 128$), được tách thành mảng số thực hai hàng kiểu `float32`: hàng 0 lưu phần thực $I$ và hàng 1 lưu phần ảo $Q$. Tập gồm $N$ khung tạo ra ba mảng `A`, `B` và `C` có cùng kích thước $N \times 2 \times L$, như minh họa tại Hình 2.5.
-
-![Hình 2.5 Biểu diễn cửa sổ I/Q gồm L điểm phức thành hai hàng số thực I và Q, ghép N cửa sổ thành mảng N × 2 × L cho mỗi nhánh.](data:image/png;base64...)
-
-*Hình 2.5 Biểu diễn cửa sổ I/Q bằng hai kênh số thực kích thước $2 \times L$ và tổ chức thành mảng $N \times 2 \times L$.*
-
-Ở nhánh A, các mẫu phức được nối theo thứ tự ký hiệu OFDM rồi theo chỉ số thời gian trong phần hữu ích. Ở nhánh B và C, các giá trị được nối theo thứ tự ký hiệu OFDM rồi theo chỉ số FFT gốc từ $0$ đến $N_{\text{FFT}} - 1$ (không `fftshift`). Cùng chỉ số hàng $i$ trên ba mảng `A`, `B`, `C` luôn tương ứng với cùng một `frame_id`. Các trường dữ liệu và siêu dữ liệu đi kèm được tóm tắt tại Bảng 2.4.
-
-*Bảng 2.4 Thông tin dữ liệu và siêu dữ liệu đi kèm mỗi khung*
-
-| **Trường dữ liệu** | **Ý nghĩa và vai trò sử dụng** |
-| --- | --- |
-| `A`, `B`, `C` | Ba mảng tensor `float32` kích thước $N \times 2 \times L$ đã chuẩn hóa RMS |
-| `labels` và `mod_label` | Nhãn nguyên `0/1/2` tương ứng `QPSK/16QAM/64QAM`; không đưa vào đầu vào I/Q |
-| `frame_ids` và `frame_id` | Mã định danh duy nhất từng khung; dùng ghép cặp A/B/C và kiểm tra tách tập |
-| `mod_type` và `channel_type` | Tên điều chế và loại kênh (`awgn`/`rayleigh`) trong bản ghi `frame_records` |
-| `snrs` và `snr_nominal_db` | Mức SNR danh định; SNR thực đo được lưu riêng ở trường `snr_measured_db` |
-| `splits` và `split` | Mã tập `0/1/2` ứng với `train/val/test`, dùng chung cho cả ba nhánh |
-| `channel_nmse`, `evm_B/C`, `ber_C`, `rms_A/B/C` | Chỉ số chẩn đoán vật lý của liên kết; chỉ dùng kiểm chứng, không cấp cho CNN |
-| `config` và `seed` | Bản sao cấu hình đầy đủ và seed gốc giúp tái lập và kiểm tra tính tương thích |
-
-## **2.2.3 Tiền xử lý và chuẩn hóa dữ liệu**
-
-Bước tiền xử lý đầu tiên là tách chính xác vùng payload và loại bỏ CP cùng preamble khỏi đầu vào phân loại. Với cấu hình cơ sở (1 preamble và 2 ký hiệu payload, mỗi ký hiệu gồm 64 mẫu hữu ích và 16 mẫu CP), khung phát có tổng chiều dài $3 \times 80 = 240$ mẫu phức; đuôi tích chập phát sinh từ kênh đa đường được cắt bỏ theo đúng chiều dài khung, giữ lại đúng $2 \times 64 = 128$ điểm phức payload cho mỗi nhánh như minh họa tại Hình 2.6.
-
-![Hình 2.6 Tách vùng payload từ khung OFDM gồm 1 preamble và 2 ký hiệu payload với FFT 64 và CP 16, tạo cửa sổ 128 điểm phức cho mỗi nhánh A, B, C.](data:image/png;base64...)
-
-*Hình 2.6 Chọn vùng payload trong cấu hình cơ sở ($N_{\text{FFT}} = 64$, $N_{\text{CP}} = 16$, 1 preamble và 2 ký hiệu payload): khung phát dài 240 mẫu, mỗi nhánh A/B/C giữ lại cửa sổ 128 điểm phức.*
-
-Sau khi tách cửa sổ phức, từng cửa sổ $u_{i,p}$ (khung thứ $i$, nhánh $p \in \{A, B, C\}$) được chuẩn hóa năng lượng hiệu dụng (RMS) về mức đơn vị bằng một hệ số vô hướng chung cho cả hai thành phần I và Q, theo công thức (2.3) và (2.4):
-
-$$P_{i,p} = \frac{1}{L}\sum_{l=0}^{L-1} \left|u_{i,p}[l]\right|^{2} \tag{2.3}$$
-
-$$v_{i,p}[l] = \frac{u_{i,p}[l]}{\sqrt{P_{i,p} + \varepsilon_{\text{norm}}}} \tag{2.4}$$
-
-trong đó $L$ là độ dài cửa sổ ($L = 128$ ở cấu hình cơ sở), $l = 0, \dots, L-1$ là chỉ số mẫu và $\varepsilon_{\text{norm}} = 10^{-12}$ ngăn chia cho 0 khi gặp cửa sổ năng lượng gần bằng 0. Việc dùng chung một hệ số $\sqrt{P_{i,p} + \varepsilon_{\text{norm}}}$ cho cả $I$ và $Q$ giúp bảo toàn hoàn toàn tỷ lệ biên độ giữa các vòng điểm và góc pha của chòm sao — tránh méo cấu trúc chòm sao như khi chuẩn hóa riêng hai trục hoặc chuẩn hóa biên độ từng điểm.
-
-Quy tắc chuẩn hóa RMS trên từng cửa sổ không phụ thuộc thống kê toàn tập nên được áp dụng nhất quán cho `train`, `validation`, `test` và giai đoạn suy luận (không gây rò rỉ thống kê giữa các tập [16]). Các mảng lưu trong tệp `.npz` đã ở trạng thái chuẩn hóa RMS; do đó, khi nạp dữ liệu từ `.npz` vào CNN tuyệt đối không chuẩn hóa lại lần thứ hai, còn đối với tín hiệu I/Q thô bên ngoài mới áp dụng đúng một lần hàm chuẩn hóa RMS trước khi dự đoán.
-
-## **2.2.4 Chia tập huấn luyện, xác thực và kiểm thử**
-
-Dữ liệu được phân tách thành ba tập `train`, `validation` và `test` với vai trò riêng biệt như đã trình bày ở mục 1.3.5 [16]. Đơn vị chia trong bộ sinh dữ liệu là từng khung (`frame_id`). Trong mỗi tổ hợp điều kiện `(điều chế, loại kênh, SNR)`, danh sách khung được xáo trộn bằng luồng ngẫu nhiên riêng rồi chia theo tỷ lệ mục tiêu 70/15/15; số lượng khung nguyên của mỗi tập được làm tròn bằng phương pháp phần dư lớn nhất (Hamilton) nhằm bảo đảm tổng số khung khớp chính xác. Cả ba nhánh A, B, C của cùng `frame_id` nhận chung một mã `split`, loại trừ hoàn toàn rò rỉ dữ liệu giữa các tập (Hình 2.7).
-
-![Hình 2.7 Sơ đồ chia dữ liệu theo frame_id trong từng tổ hợp điều chế, loại kênh và SNR; ba biểu diễn A, B, C của cùng khung kế thừa cùng mã tập.](data:image/png;base64...)
-
-*Hình 2.7 Quy trình chia dữ liệu theo `frame_id` trong từng tổ hợp điều kiện `(điều chế, kênh, SNR)` theo tỷ lệ 70/15/15.*
-
-Do số lượng khung trên mỗi điều kiện (`--num-frames`) và chế độ SNR (`demo` hoặc `full`) có thể thay đổi linh hoạt cho nhiều bài kiểm thử trong đồ án, Bảng 2.5 minh họa một phép tính phân bổ trên **kịch bản kiểm thử nhỏ** gồm 20 khung/điều kiện với 3 lớp điều chế, 2 loại kênh và 3 mức SNR chế độ `demo` ($0, 10, 20\text{ dB}$), cho tổng cộng $N = 3 \times 2 \times 3 \times 20 = 360$ khung (mỗi điều kiện chia chính xác thành 14 khung train, 3 validation và 3 test).
-
-*Bảng 2.5 Ví dụ phân bổ khung cho kịch bản kiểm thử nhỏ (360 khung, tỷ lệ 70/15/15)*
-
-| **Tập dữ liệu** | **Số khung độc lập** | **Số mẫu ở mỗi nhánh (A, B hoặc C)** | **Tỷ lệ khung** |
+| **Kịch bản** | **Tham số vật lý đặc trưng** | **Cửa sổ CNN ($L$)** | **Mục tiêu khảo sát đối với CNN** |
 | --- | --- | --- | --- |
-| Train | 252 | 252 | 70% |
-| Validation | 54 | 54 | 15% |
-| Test | 54 | 54 | 15% |
-| **Tổng** | **360** | **360** | **100%** |
+| **TH1 — Cơ sở** | $N_{\text{FFT}} = 64$, $N_{\text{CP}} = 16$, $N_{\text{sym}} = 2$, AWGN & Rayleigh 8 tap, `allow_isi = False`, `seed = 3101` | $L = 128$ | Làm mốc tham chiếu chuẩn không có ISI ($N_{\text{CP}} = 16 > 7$) để đối chiếu ba nhánh A, B, C khi cửa sổ quan sát ngắn. |
+| **TH2 — Mở rộng quan sát** | $N_{\text{FFT}} = 64$, $N_{\text{CP}} = 16$, $N_{\text{sym}} = 4$, AWGN & Rayleigh 8 tap, `allow_isi = False`, `seed = 3102` | $L = 256$ | Giữ nguyên điều kiện kênh của TH1 nhưng tăng gấp đôi $N_{\text{sym}}$ lên 4 ký hiệu nhằm đo lợi ích thống kê của cửa sổ dài khi phân tách 16QAM và 64QAM. |
+| **TH5 — Nhiễu ISI** | $N_{\text{FFT}} = 64$, $N_{\text{CP}} = 4$, $N_{\text{sym}} = 4$, Rayleigh 8 tap, `allow_isi = True`, `seed = 3105` | $L = 256$ | Giữ cùng $L = 256$ như TH2 nhưng rút ngắn $N_{\text{CP}} = 4 < 7$ để đo trực tiếp mức suy giảm nhận dạng do ISI và ICI gây ra. |
 
-Cần lưu ý ba mảng A, B, C tạo ra 1.080 tensor biểu diễn nhưng chỉ xuất phát từ 360 khung thu độc lập (không cộng gộp thành 1.080 khung). Tương tự, với cùng cấu trúc nhưng mở rộng sang dải đầy đủ 16 mức SNR (`full`): nếu chọn 10 khung/điều kiện sẽ thu được 960 khung, 20 khung/điều kiện thu được 1.920 khung, hoặc 100 khung/điều kiện thu được 9.600 khung. Quy mô thực tế của từng bộ dữ liệu phục vụ huấn luyện và đánh giá sẽ được công bố theo tệp siêu dữ liệu tương ứng tại Chương 3.
+Cách bố trí tham số giữa ba kịch bản tuân theo nguyên tắc **cô lập từng biến tác động**: cặp `(TH1, TH2)` chỉ thay đổi duy nhất tham số `num_payload_symbols` ($2 \to 4$, kéo theo $L: 128 \to 256$ theo công thức 2.1), còn cặp `(TH2, TH5)` giữ cố định $L = 256$ trên kênh Rayleigh 8 tap nhưng thay đổi cặp tham số liên kết `(cp_length: 16 -> 4, allow_isi: False -> True)`. Ở cấu hình đầy đủ (`snr_mode = "full"`), dải SNR quét qua 16 mức từ $-10\text{ dB}$ đến $20\text{ dB}$ với bước nhảy $2\text{ dB}$. Mỗi bộ dữ liệu dùng một hạt giống gốc (`seed`) riêng biệt và được hàm `generate_dataset` phân tách thành bốn luồng ngẫu nhiên độc lập qua `np.random.SeedSequence(seed).spawn(4)` (sinh bit phát, sinh kênh, sinh nhiễu và chia tập), nhờ đó ba bộ dữ liệu không trùng lặp hiện thực tín hiệu ngẫu nhiên nhưng vẫn tái lập chính xác tuyệt đối 100% khi chạy lại.
 
-## **2.2.5 Lưu trữ và kiểm tra tập dữ liệu**
+![Hình 2.4 Quy trình sinh payload có nhãn cho từng khung, truyền qua kênh và nhiễu, trích xuất đồng bộ ba nhánh A, B, C và gán mã chia tập.](../figures/Hinh_2_4.png)
 
-Mỗi bộ dữ liệu sinh ra được lưu thành một cặp tệp đồng bộ dưới thư mục `data/` (phân nhóm `data/demo/`, `data/smoke/` và `data/research/`): tệp nén `.npz` chứa các mảng `A`, `B`, `C`, `labels`, `snrs`, `frame_ids`, `splits` và tệp `_meta.json` đi kèm lưu cấu hình, danh sách SNR hiệu lực (`effective_snr_list`), loại kênh (`effective_channel_types`), tỷ lệ chia và danh sách `frame_records`.
+*Hình 2.4 Quy trình tạo dữ liệu ghép cặp A/B/C theo từng `frame_id` sử dụng bốn luồng ngẫu nhiên độc lập từ `SeedSequence` (minh họa với cửa sổ cơ sở $L = 128$ của TH1).*
 
-Quy trình sinh và kiểm tra bộ dữ liệu qua dòng lệnh gói `ofdm` (chạy từ thư mục gốc dự án với `PYTHONPATH="."`) gồm các thao tác chính sau:
+Khi người dùng chọn một mẫu (`TH1`, `TH2`, `TH5`) rồi thay đổi bất kỳ thông số nào (như $N_{\text{FFT}}$, $N_{\text{CP}}$, $N_{\text{sym}}$, số tap, danh sách SNR hay số khung mỗi tổ hợp điều kiện), dịch vụ `estimate_dataset_spec` tính trước tức thời độ dài cửa sổ $L$, tổng số mẫu và dung lượng bộ nhớ, đồng thời lưu nguyên vẹn từ điển `config` thực tế đã dùng vào tệp `_meta.json` của bộ dữ liệu đó để mọi bước huấn luyện, đánh giá và mô phỏng về sau tự động đọc lại đúng cấu hình vật lý của kịch bản.
 
-- **Chế độ tạo bộ kiểm thử nhanh (`demo`):** Chạy mô-đun `ofdm` với lệnh con `generate`, chọn cấu hình `ofdm/configs/ofdm_baseline.json`, cờ `--snr-mode demo` cùng tham số số khung `--num-frames` và thư mục đích `--output-dir` mới (chương trình từ chối ghi đè bộ dữ liệu cũ), tạo cặp tệp `ofdm_baseline_demo.npz` và `ofdm_baseline_demo_meta.json`.
-- **Chế độ tạo bộ dải SNR đầy đủ (`full`):** Chuyển cờ sang `--snr-mode full` (16 mức SNR từ $-10$ đến $20\text{ dB}$) và chỉ định thư mục riêng dưới `data/research/`, tạo cặp tệp `ofdm_baseline_full.npz` và `ofdm_baseline_full_meta.json`.
-- **Chế độ kiểm chứng vật lý tự động (`validate`) và kiểm tra dữ liệu CNN (`inspect-data`):** Chạy kiểm chứng 6 nhóm điều kiện vật lý của chuỗi OFDM và chạy kiểm định tính toàn vẹn dữ liệu trước khi huấn luyện theo các tiêu chí ở Bảng 2.6.
+## **2.2.2 Biểu diễn tensor hai kênh I/Q và chuẩn hóa năng lượng RMS**
 
-*Bảng 2.6 Các điều kiện kiểm tra bắt buộc đối với bộ dữ liệu trước khi huấn luyện*
+Do các tầng tích chập tiêu chuẩn trong PyTorch thao tác trên trường số thực, mỗi cửa sổ phức độ dài $L$ sau khi cắt bỏ preamble và CP (minh họa cho cấu hình cơ sở $L = 128$ tại Hình 2.6) được ánh xạ thành ma trận thực hai hàng kiểu `float32`: hàng $0$ biểu diễn thành phần đồng pha $I = \operatorname{Re}\{v\}$ và hàng $1$ biểu diễn thành phần vuông pha $Q = \operatorname{Im}\{v\}$. Ghép $N$ khung thu tạo thành ba mảng tensor `A`, `B`, `C` có kích thước $(N, 2, L)$ như Hình 2.5.
 
-| **Nhóm kiểm tra** | **Điều kiện cần đạt** |
-| --- | --- |
-| Kích thước và kiểu dữ liệu | Các mảng A, B, C đúng dạng $N \times 2 \times L$, kiểu `float32`, toàn bộ giá trị hữu hạn (không `NaN`/`Inf`). |
-| Nhãn và ghép cặp A/B/C | Nhãn nằm trong $\{0, 1, 2\}$, khớp `mod_type`; cùng chỉ số hàng ở A/B/C có chung `frame_id` và mã `split`. |
-| Độc lập giữa các tập | Không có bất kỳ `frame_id` (hoặc khóa nhóm nguồn nếu có) trùng lặp giữa `train`, `validation` và `test`. |
-| Chuẩn hóa công suất và phân bố | Công suất trung bình mỗi cửa sổ sau chuẩn hóa RMS xấp xỉ 1; số lượng mẫu theo lớp, kênh, SNR khớp metadata. |
-| Chuỗi vật lý và tính tái lập | Thu – phát không nhiễu đạt $\text{BER} = 0$, $\text{NMSE} \approx 0$; phương sai nhiễu AWGN trên I/Q khớp lý thuyết; cùng seed tái lập cùng dữ liệu. |
+![Hình 2.5 Biểu diễn cửa sổ I/Q gồm L điểm phức thành hai hàng số thực I và Q, ghép N cửa sổ thành mảng N × 2 × L cho mỗi nhánh.](../figures/Hinh_2_5.png)
 
-Với giao diện dữ liệu `.npz` và `_meta.json` đã chuẩn hóa này, phân hệ CNN tại mục 2.3 có thể trực tiếp nạp dữ liệu, kiểm chứng dấu vân tay tệp (`SHA-256`) và thay đổi kiến trúc hoặc siêu tham số huấn luyện mà vẫn bảo đảm đối chiếu trên đúng cùng một tập khung kiểm thử.
+*Hình 2.5 Cấu trúc tensor hai kênh số thực kích thước $2 \times L$ cho từng khung và mảng dữ liệu $N \times 2 \times L$.*
 
-# **2.3 Thiết kế CNN, huấn luyện mô hình và mô phỏng bằng Python**
+![Hình 2.6 Tách vùng payload từ khung OFDM gồm 1 preamble và 2 ký hiệu payload với FFT 64 và CP 16, tạo cửa sổ 128 điểm phức cho mỗi nhánh A, B, C.](../figures/Hinh_2_6.png)
 
-Trên cơ sở luồng tín hiệu ở mục 2.1 và giao diện dữ liệu I/Q ở mục 2.2, mục này trình bày môi trường thực thi, tổ chức mã nguồn Python, kiến trúc mạng CNN 1D, quy trình huấn luyện – lựa chọn mô hình và quy trình suy luận đã được triển khai hoàn chỉnh trong hai gói `ofdm/` và `Cnn/`. Tương tự mục 2.2, kiến trúc và bộ siêu tham số trình bày dưới đây là **cấu hình cơ sở chuẩn** (`Cnn/configs/cnn_baseline.json`) — một trong các cấu hình kiểm thử của đồ án, cho phép điều chỉnh linh hoạt trong các thí nghiệm so sánh hoặc tối ưu hóa ở Chương 3.
+*Hình 2.6 Minh họa tách vùng payload trên kịch bản cơ sở TH1 ($N_{\text{FFT}} = 64$, $N_{\text{CP}} = 16$, $N_{\text{sym}} = 2 \Rightarrow L = 128$); với TH2 và TH5 ($N_{\text{sym}} = 4$), vùng hữu ích mở rộng tương ứng lên $L = 256$.*
 
-## **2.3.1 Môi trường Python và tổ chức chương trình**
+Trước khi tách hai hàng $I$ và $Q$, biên độ thăng giáng do suy hao kênh hoặc biến thiên công suất sau cân bằng ZF giữa các khung khác nhau phải được đưa về cùng một thang đo năng lượng để ổn định gradient cho mạng CNN. Trong `normalize_window_rms` (`ofdm/dataset.py`), từng cửa sổ phức $u_{i,p}[l]$ ($l = 0, \dots, L-1$) của khung $i$, nhánh $p \in \{A, B, C\}$ được chuẩn hóa năng lượng hiệu dụng (RMS) về mức đơn vị bằng **một hệ số vô hướng chung** cho cả phần thực và phần ảo theo công thức (2.4):
 
-Hệ thống được triển khai và kiểm thử trong môi trường ảo Python cô lập (`.venv`) trên nền tảng Windows 11 64-bit có hỗ trợ tăng tốc GPU CUDA. Bảng 2.7 ghi nhận cấu hình phần cứng và phiên bản các thư viện phần mềm chính đã được xác minh trực tiếp trong môi trường thực nghiệm của đồ án.
+$$P_{i,p} = \frac{1}{L}\sum_{l=0}^{L-1} \left|u_{i,p}[l]\right|^{2}, \qquad v_{i,p}[l] = \frac{u_{i,p}[l]}{\sqrt{P_{i,p} + \varepsilon_{\text{norm}}}} \tag{2.4}$$
 
-*Bảng 2.7 Cấu hình môi trường phần cứng và phần mềm thực nghiệm*
+trong đó hằng số $\varepsilon_{\text{norm}} = 10^{-12}$ (`norm_epsilon`) bảo vệ phép chia khỏi suy biến số học khi công suất cửa sổ tiệm cận $0$. Thiết kế chuẩn hóa này giải quyết đồng thời hai yêu cầu kỹ thuật quan trọng:
 
-| **Thành phần** | **Thông số môi trường thực nghiệm** |
-| --- | --- |
-| Bộ xử lý (CPU) | AMD Ryzen 5 5600H (6 nhân, 12 luồng) |
-| Bộ nhớ hệ thống (RAM) | 16 GB |
-| Bộ xử lý đồ họa (GPU) | NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM, CUDA 12.8) |
-| Hệ điều hành | Windows 11 Pro 64-bit |
-| Môi trường Python & học sâu | Python 3.12.10; PyTorch 2.11.0+cu128 (hỗ trợ GPU CUDA) |
-| Thư viện xử lý số & đánh giá | NumPy 2.5.4; scikit-learn 1.9.1; Matplotlib |
+1. **Bảo toàn hình học biên độ – pha của chòm sao:** Vì cả $\operatorname{Re}\{u_{i,p}\}$ và $\operatorname{Im}\{u_{i,p}\}$ cùng chia cho một mẫu số thực dương $\sqrt{P_{i,p} + \varepsilon_{\text{norm}}}$, góc pha của từng điểm mẫu và tỷ số khoảng cách giữa các vành năng lượng bên trong chòm sao 16QAM, 64QAM được giữ nguyên vẹn (không bị kéo méo elip như khi chuẩn hóa lệch phương sai từng trục $I, Q$, và không làm sụp đổ các vòng biên độ của QAM về đường tròn đơn vị như khi chuẩn hóa theo từng mẫu).
+2. **Độc lập thống kê giữa các mẫu:** Phép chuẩn hóa tính hoàn toàn nội tại trên từng cửa sổ độ dài $L$, không cần ước lượng trung bình hay độ lệch chuẩn toàn cục trên tập huấn luyện, do đó loại bỏ hoàn toàn nguy cơ rò rỉ thống kê giữa tập `train`, `validation` và `test` [16], đồng thời áp dụng đồng nhất khi suy luận trực tuyến từng khung đơn lẻ.
 
-Trong chương trình, NumPy đảm nhiệm xử lý tín hiệu số và sinh tập dữ liệu OFDM; PyTorch đảm nhiệm định nghĩa mạng CNN 1D, lan truyền ngược, huấn luyện trên CPU/GPU và lưu nạp checkpoint; scikit-learn hỗ trợ tính ma trận nhầm lẫn và chỉ số Macro-F1; Matplotlib phục vụ vẽ biểu đồ chòm sao, đường cong học và đường cong Accuracy–SNR. Mọi lần huấn luyện đều tự động ghi lại phiên bản các thư viện, thiết bị tính toán và dấu vân tay `SHA-256` của tập dữ liệu nhằm bảo đảm khả năng tái lập và truy vết.
+## **2.2.3 Phân tách tập theo khung và kiểm định hợp đồng dữ liệu đa kịch bản**
 
-**Tổ chức chương trình.** Toàn bộ mã nguồn mô phỏng và học máy được tổ chức theo cấu trúc mô-đun rõ ràng trong thư mục gốc dự án (`ofdm/`, `Cnn/`, `Test/`, `data/`, `outputs/`), tóm tắt tại Bảng 2.8.
+Trong `ofdm/dataset.py`, đơn vị phân tách dữ liệu bắt buộc là mã định danh khung `frame_id` thay vì từng nhánh riêng lẻ (Hình 2.7). Bên trong mỗi tổ hợp điều kiện `(điều chế, kênh truyền, mức SNR)`, hàm `partition_frame_splits` xáo trộn ngẫu nhiên các khung và phân bổ vào ba tập `train` (`0`), `val` (`1`) và `test` (`2`) theo tỷ lệ `split_ratios = 70% / 15% / 15%` bằng quy tắc làm tròn phần dư lớn nhất (Hamilton), bảo đảm mọi lớp điều chế và mọi mức SNR đều hiện diện cân bằng tuyệt đối ở cả ba tập mà tổng số khung không bị sai lệch. Ba biểu diễn `A[i]`, `B[i]`, `C[i]` của cùng khung thứ $i$ nhận chung một nhãn `labels[i]` và một mã `splits[i]`.
 
-*Bảng 2.8 Cấu trúc các mô-đun phần mềm của hệ thống mô phỏng OFDM và CNN*
+![Hình 2.7 Sơ đồ chia dữ liệu theo frame_id trong từng tổ hợp điều chế, loại kênh và SNR; ba biểu diễn A, B, C của cùng khung kế thừa cùng mã tập.](../figures/Hinh_2_7.png)
 
-| **Mô-đun / Thư mục** | **Đầu vào chính** | **Đầu ra và trách nhiệm** |
+*Hình 2.7 Cơ chế phân tầng và gán chung mã tập (`train/val/test`) theo `frame_id` cho cả ba nhánh A, B, C.*
+
+Mỗi bộ dữ liệu lưu thành cặp tệp `.npz` (chứa các mảng `A`, `B`, `C`, `labels`, `snrs`, `frame_ids`, `splits`) và `_meta.json` (lưu cấu hình thực tế, ánh xạ lớp và bản ghi chẩn đoán từng khung). Để ba bộ dữ liệu khác nhau về cấu hình vật lý (`TH1`, `TH2`, `TH5`) có thể dùng chung trong cùng một lượt huấn luyện CNN, hàm `validate_dataset_bundle` (`ofdm/dataset.py`) kết hợp với `load_cnn_bundle` (`Cnn/data.py`) và `train_scenarios` (`Cnn/scenario_experiment.py`) thực thi chuỗi kiểm tra hợp đồng dữ liệu nghiêm ngặt bằng mã nguồn:
+
+- **Tính toàn vẹn nội bộ từng bộ dữ liệu:** Xác nhận các mảng `A`, `B`, `C` có dạng `(N, 2, L)` kiểu `float32` hữu hạn, công suất trung bình mỗi cửa sổ xấp xỉ $1$, không giao nhau tập `frame_id` (và khóa nguồn `parent_frame_id` / `realization_id` nếu có) giữa `train`, `val`, `test`.
+- **Tính tương thích liên kịch bản:** Cho phép ba bộ dữ liệu `TH1`, `TH2`, `TH5` khác nhau về $N_{\text{FFT}}$, $N_{\text{CP}}$, dải SNR, độ dài cửa sổ $L$ và `seed`, nhưng bắt buộc ba tệp `.npz` phải có mã băm `SHA-256` phân biệt (ngăn chọn nhầm trùng bộ dữ liệu), khớp chính xác thứ tự ánh xạ nhãn `["QPSK", "16QAM", "64QAM"]` và dùng chung hằng số chuẩn hóa `norm_epsilon` để thang biên độ đầu vào của mạng CNN hoàn toàn đồng nhất.
+
+# **2.3 Thiết kế chức năng mạng CNN, huấn luyện đa kịch bản và đánh giá trên Python**
+
+Dựa trên hợp đồng tensor `(N, 2, L)` đã thiết lập tại mục 2.2, mục này đi sâu giải thích kiến trúc phần mềm, cơ chế toán học – chức năng của từng khối bên trong mạng `CNN1D`, thuật toán huấn luyện xen kẽ batch qua ba kịch bản, quy tắc tuyển chọn mô hình theo trường hợp yếu nhất và cơ chế suy luận – đối chiếu bộ thu.
+
+## **2.3.1 Môi trường thực thi và kiến trúc phân tầng mã nguồn**
+
+Hệ thống được phát triển và kiểm chứng trong môi trường ảo Python 3.12 trên Windows 11 với khả năng tăng tốc song song qua GPU CUDA (Bảng 2.4). Mã nguồn được phân tách thành ba tầng độc lập để tránh phụ thuộc chéo: tầng mô phỏng vật lý `ofdm/` (chỉ dùng NumPy), tầng học sâu `Cnn/` (PyTorch, scikit-learn) và tầng dịch vụ – giao diện thực nghiệm `Web/` (FastAPI, SQLite, React/TypeScript).
+
+*Bảng 2.4 Môi trường thực nghiệm và phân rã chức năng các mô-đun cốt lõi*
+
+| **Phân hệ / Thành phần** | **Mô-đun đại diện trong mã nguồn** | **Vai trò trong chuỗi xử lý và thực nghiệm** |
 | --- | --- | --- |
-| `ofdm/configs/ofdm_baseline.json`, `ofdm/config.py` | Tham số OFDM, kênh, SNR, seed, tỷ lệ chia | Quản lý cấu hình JSON và đối tượng `OFDMConfig` kèm kiểm tra ràng buộc vật lý. |
-| `ofdm/modulation.py` | Chuỗi bit hoặc ký hiệu, loại điều chế | Ánh xạ/giải ánh xạ QPSK, 16QAM, 64QAM chuẩn hóa năng lượng; tính EVM, BER. |
-| `ofdm/transmitter.py` | Bit payload, `OFDMConfig`, nguồn ngẫu nhiên | Tạo preamble BPSK cố định, IFFT trực chuẩn, chèn CP và ghép khung phát. |
-| `ofdm/channel.py` | Khung phát, loại kênh, SNR, nguồn ngẫu nhiên | Mô phỏng truyền qua kênh AWGN hoặc Rayleigh đa đường; ghi chẩn đoán kênh. |
-| `ofdm/receiver.py` | Khung thu đã căn chỉnh, cấu trúc khung, preamble | Bỏ CP, FFT, ước lượng LS, cân bằng ZF có điều hòa; trích ba chuỗi thô A, B, C. |
-| `ofdm/dataset.py`, `ofdm/__main__.py` | Cấu hình, số khung/điều kiện, chế độ SNR | Chuẩn hóa RMS, chia tập theo `frame_id`, lưu `.npz`/`_meta.json`; CLI `demo`/`validate`/`generate`. |
-| `Cnn/configs/cnn_baseline.json`, `Cnn/config.py` | Siêu tham số học, kiến trúc, nhánh, danh sách seed | Quản lý cấu hình huấn luyện `TrainConfig` và kiểm tra tính hợp lệ tham số. |
-| `Cnn/data.py` | Tệp `.npz` và `_meta.json`, tên nhánh A/B/C | Kiểm định tính toàn vẹn dữ liệu, kiểm tra chống rò rỉ nhóm, đóng gói `OFDMDataset` và `DataLoader`. |
-| `Cnn/model.py` | Tensor `(B, 2, L)`, tham số kiến trúc | Định nghĩa mạng `CNN1D`, hàm chuẩn hóa thô `normalize_raw_iq`, API suy luận `predict` và đo độ trễ `benchmark_latency`. |
-| `Cnn/train.py` | Dataset, `TrainConfig`, thư mục đầu ra | Khởi tạo trọng số chung theo seed, huấn luyện độc lập từng nhánh, lưu `best.pt`, `history` và `run_metadata.json`. |
-| `Cnn/evaluate.py`, `Cnn/plots.py`, `Cnn/__main__.py` | Checkpoint `best.pt`, dataset kiểm thử, split | Kiểm chứng `SHA-256` dataset, tính Accuracy/Macro-F1/ma trận nhầm lẫn theo kênh và SNR, vẽ biểu đồ; CLI `inspect-data`/`train`/`evaluate`. |
-| `Test/test_ofdm_*.py`, `Cnn/tests/test_cnn_*.py` | Các kịch bản kiểm thử đơn vị và tích hợp | Bộ kiểm thử tự động xác minh vật lý OFDM, hợp đồng dữ liệu, huấn luyện và đánh giá CNN. |
+| **Nền tảng tính toán** | Python 3.12.10, PyTorch 2.11+cu128, NumPy 2.5, scikit-learn 1.9 | Thực thi trên AMD Ryzen 5 5600H (16 GB RAM) và GPU NVIDIA RTX 3050 Laptop (CUDA 12.8). |
+| **Tầng vật lý & dữ liệu (`ofdm/`)** | `config.py`, `transmitter.py`, `channel.py`, `receiver.py`, `dataset.py` | Kiểm soát ràng buộc OFDM/ISI, mô phỏng phát – kênh – thu, chuẩn hóa RMS và xuất gói `.npz` + `_meta.json`. |
+| **Tầng mô hình & học sâu (`Cnn/`)** | `config.py`, `data.py`, `model.py`, `train.py`, `evaluate.py`, `scenario_experiment.py` | Định nghĩa `CNN1D`, bộ nạp `OFDMDataset`, vòng học xen kẽ batch, chọn `best.pt` và xuất ma trận đánh giá 3×3. |
+| **Tầng điều phối & Web (`Web/`)** | `dataset_service.py`, `cnn_service.py`, `cnn_activation_service.py`, `job_manager.py`, React UI | Tạo/chọn kịch bản trực quan, theo dõi tiến độ epoch nền, trực quan hóa kích hoạt 7 bước CNN và đối chiếu bộ thu mù. |
 
-Bộ đọc dữ liệu trong `Cnn/data.py` đối chiếu chặt chẽ từng chỉ số `frame_id` giữa mảng `.npz` và `frame_records` trong `_meta.json`, tách đúng ba tập `train` (`split = 0`), `val` (`split = 1`) và `test` (`split = 2`), đồng thời giữ liên kết giữa tensor `float32`, nhãn `int64`, `frame_id`, `snr` và `channel_type` trong mọi lô huấn luyện. Mọi lần chạy đều ghi vào một thư mục riêng dưới `outputs/cnn/` và từ chối ghi đè kết quả cũ để bảo vệ lịch sử thí nghiệm.
+Mọi lượt huấn luyện đều tự động ghi nhận phiên bản thư viện (`get_library_versions`), cấu hình hiệu lực (`effective_config.json`) và mã băm `SHA-256` của từng bộ dữ liệu kịch bản (`scenario_manifest.json`) để bảo đảm truy vết chặt chẽ khi xuất kết quả sang Chương 3.
 
-## **2.3.2 Thiết kế kiến trúc CNN**
+## **2.3.2 Phân tích sâu chức năng từng khối của mạng `CNN1D` và thể hiện trong code**
 
-Kiến trúc cơ sở triển khai trong `Cnn/model.py` là mạng CNN một chiều (`CNN1D`) thao tác trực tiếp trên tensor đầu vào số thực hai kênh I/Q có kích thước $B \times 2 \times L$ (theo quy ước `Conv1d` của PyTorch [12]). Với cấu hình OFDM cơ sở tại mục 2.2 ($L = 128$), đầu vào có dạng $B \times 2 \times 128$. Kiến trúc này được thiết kế gọn nhẹ nhằm làm cấu hình cơ sở đối chiếu hiệu quả giữa ba nhánh A, B và C; số kênh lọc, kích thước nhân tích chập, số nơ-ron tầng ẩn và tỷ lệ Dropout đều có thể điều chỉnh qua cấu hình JSON ở các kịch bản kiểm thử mở rộng.
+Kiến trúc mạng phân loại triển khai trong lớp `CNN1D` (`Cnn/model.py`) được thiết kế thống nhất cho cả ba nhánh A, B, C nhưng mỗi nhánh sở hữu một bộ trọng số riêng biệt. Sơ đồ luồng biến đổi tensor và phân bổ tham số được minh họa tại Hình 2.8 và tổng hợp định lượng cho chiều dài tổng quát $L$ tại Bảng 2.5.
 
-![Hình 2.8 Kiến trúc mạng CNN 1D cơ sở gồm hai khối tích chập trên hai kênh I/Q, gộp trung bình toàn cục và hai tầng kết nối đầy đủ cho ba logits đầu ra.](../figures/Hinh_2_8_Kien_truc_CNN1D.png)
+![Hình 2.8 Kiến trúc mạng CNN 1D bất biến độ dài cửa sổ L.](../figures/Hinh_2_8_Kien_truc_CNN1D.png)
 
-*Hình 2.8 Kiến trúc mạng CNN 1D cơ sở với chiều dài cửa sổ $L = 128$ (`Cnn/model.py`).*
+*Hình 2.8 Kiến trúc mạng `CNN1D` (50.499 tham số học).*
 
-Hình 2.8 và Bảng 2.9 trình bày luồng kích thước tensor và số lượng tham số học qua từng tầng của mô hình cơ sở (tổng cộng 50.499 tham số học).
+*Bảng 2.5 Luồng biến đổi tensor, vùng cảm thụ và cơ cấu tham số của mạng `CNN1D` theo độ dài tổng quát $L$*
 
-*Bảng 2.9 Cấu hình tầng, kích thước đầu ra và số tham số của mạng CNN 1D cơ sở ($L = 128$)*
-
-| **Khối xử lý** | **Cấu hình chính** | **Kích thước đầu ra** | **Tham số học** |
+| **Giai đoạn trong `CNN1D`** | **Tham số thiết kế & liên hệ cấu hình** | **Kích thước tensor đầu ra** | **Số tham số học** |
 | --- | --- | --- | --- |
-| Đầu vào | Hai kênh số thực I và Q | $B \times 2 \times 128$ | 0 |
-| Tích chập 1 (`conv1` + `relu1`) | `Conv1d(2 → 64, k=7, s=1, p=3)`; ReLU | $B \times 64 \times 128$ | 960 |
-| Tích chập 2 (`conv2` + `relu2`) | `Conv1d(64 → 128, k=5, s=1, p=2)`; ReLU | $B \times 128 \times 128$ | 41.088 |
-| Gộp toàn cục & trải phẳng | `AdaptiveAvgPool1d(1)`; `Flatten(start_dim=1)` | $B \times 128$ | 0 |
-| Kết nối đầy đủ 1 (`fc1` + `relu3` + `dropout`) | `Linear(128 → 64)`; ReLU; `Dropout(0,3)` | $B \times 64$ | 8.256 |
-| Tầng đầu ra (`fc2`) | `Linear(64 → 3)` (trả về logits thô) | $B \times 3$ | 195 |
-| **Tổng cộng** | **Kiến trúc `CNN1D` cơ sở (`Cnn/model.py`)** | **3 logits mỗi cửa sổ** | **50.499** |
+| Đầu vào hai kênh I/Q | `in_channels = 2` ($I$ ở kênh 0, $Q$ ở kênh 1) | $(B, 2, L)$ | $0$ |
+| Khối tích chập 1 (`conv1` + `relu1`) | $C_1 = 64$, nhân lẻ $k_1 = 7$, $s = 1$, đệm $p_1 = (k_1 - 1)/2 = 3$ | $(B, 64, L)$ | $2 \times 64 \times 7 + 64 = 960$ |
+| Khối tích chập 2 (`conv2` + `relu2`) | $C_2 = 128$, nhân lẻ $k_2 = 5$, $s = 1$, đệm $p_2 = (k_2 - 1)/2 = 2$ | $(B, 128, L)$ | $64 \times 128 \times 5 + 128 = 41.088$ |
+| Gộp thống kê toàn khung (`pool` + `flatten`) | `AdaptiveAvgPool1d(1)` nối tiếp `Flatten(start_dim=1)` | $(B, 128)$ | $0$ |
+| Tầng ẩn phân loại (`fc1` + `relu3` + `dropout`) | `fc1_units = 64`, kích hoạt `ReLU`, điều chuẩn `dropout_rate = 0,3` | $(B, 64)$ | $128 \times 64 + 64 = 8.256$ |
+| Tầng đầu ra (`fc2`) | `Linear(64 -> num_classes)` với `num_classes = 3` (logits thô) | $(B, 3)$ | $64 \times 3 + 3 = 195$ |
+| **Tổng hợp toàn mô hình** | **Độc lập hoàn toàn với chiều dài cửa sổ $L$ (`L = 128` hoặc `256`)** | **$(B, 3)$** | **50.499** |
 
-Quy trình lan truyền thẳng của mạng `CNN1D` được tổ chức gọn qua các bước xử lý tuần tự sau (triển khai trong `Cnn/model.py`):
+Cấu trúc khởi tạo và quy trình lan truyền thẳng của mạng được hiện thực trực tiếp trong `Cnn/model.py` như sau:
 
-- **Kiểm tra đầu vào:** Xác nhận tensor đầu vào có đúng 3 chiều `(B, 2, L)` với $B > 0$ và $L > 0$, trong đó kênh 0 là $I$ và kênh 1 là $Q$.
-- **Trích xuất đặc trưng tầng 1:** Áp dụng `Conv1d` gồm 64 bộ lọc kích thước nhân $k = 7$, bước trượt $s = 1$, đệm đối xứng $p = 3$ (bảo toàn chiều dài $L = 128$) kèm hệ số dịch (bias), theo sau bởi hàm kích hoạt phi tuyến `ReLU`.
-- **Trích xuất đặc trưng tầng 2:** Áp dụng `Conv1d` gồm 128 bộ lọc kích thước nhân $k = 5$, bước trượt $s = 1$, đệm đối xứng $p = 2$ (tiếp tục bảo toàn chiều dài $L = 128$) kèm bias, theo sau bởi hàm kích hoạt `ReLU`.
-- **Tổng hợp đặc trưng bất biến độ dài:** Áp dụng gộp trung bình toàn cục `AdaptiveAvgPool1d(1)` để nén toàn bộ chiều dài $L$ của mỗi kênh thành một giá trị đại diện duy nhất, sau đó trải phẳng thành vector 128 chiều. Nhờ lớp này, kiến trúc không phụ thuộc cứng vào $L = 128$ mà vẫn hoạt động ổn định nếu thay đổi độ dài cửa sổ ở các bài kiểm thử khác.
-- **Bộ phân loại và chống quá khớp:** Đưa vector 128 chiều qua tầng kết nối đầy đủ `Linear(128 → 64)`, kích hoạt `ReLU` và áp dụng `Dropout` với tỷ lệ $0{,}3$ (chỉ hoạt động khi huấn luyện) nhằm hạn chế quá khớp, cuối cùng qua tầng `Linear(64 → 3)` để xuất trực tiếp 3 giá trị logits chưa chuẩn hóa.
+```python
+# Trích lược định nghĩa các khối chức năng và hàm forward trong Cnn/model.py (CNN1D)
+pad1 = (conv1_kernel - 1) // 2   # k1 = 7 -> pad1 = 3: bảo toàn chiều dài L
+self.conv1 = nn.Conv1d(in_channels, conv1_channels, kernel_size=conv1_kernel, stride=1, padding=pad1)
+self.relu1 = nn.ReLU()
 
-Kiến trúc cơ sở không sử dụng `MaxPool1d` giữa hai tầng tích chập để giữ nguyên độ phân giải dọc chuỗi trước khi tổng hợp toàn cục, đồng thời giữ mô hình gọn nhẹ với 50.499 tham số học. Cùng một lớp mạng được khởi tạo lại thành ba mô hình riêng cho ba nhánh A, B và C thay vì chia sẻ trọng số, do ý nghĩa vật lý của trục $L$ khác nhau giữa miền thời gian (nhánh A) và miền tần số (nhánh B, C). Cần lưu ý rằng việc nối hai ký hiệu OFDM liên tiếp thành một chuỗi $L = 128$ có thể tạo điểm chuyển tiếp tại ranh giới ký hiệu; đây là đặc điểm cần xem xét khi phân tích kết quả thực nghiệm ở Chương 3.
+pad2 = (conv2_kernel - 1) // 2   # k2 = 5 -> pad2 = 2: tiếp tục bảo toàn chiều dài L
+self.conv2 = nn.Conv1d(conv1_channels, conv2_channels, kernel_size=conv2_kernel, stride=1, padding=pad2)
+self.relu2 = nn.ReLU()
 
-## **2.3.3 Quy trình huấn luyện và lựa chọn mô hình**
+self.pool = nn.AdaptiveAvgPool1d(1)
+self.flatten = nn.Flatten(start_dim=1)
+self.fc1 = nn.Linear(conv2_channels, fc1_units)
+self.relu3 = nn.ReLU()
+self.dropout = nn.Dropout(p=dropout_rate)
+self.fc2 = nn.Linear(fc1_units, num_classes)
 
-Mỗi mô hình được huấn luyện có giám sát bằng hàm mất mát `CrossEntropyLoss` (`reduction="mean"`) nhận trực tiếp tensor logits kích thước $B \times 3$ và vector nhãn số nguyên $\{0, 1, 2\}$, không đặt hàm Softmax trước hàm mất mát [15]. Thuật toán tối ưu sử dụng trong cấu hình cơ sở là **Adam** [19].
+def forward(self, x: torch.Tensor) -> torch.Tensor:
+    h = self.relu1(self.conv1(x))                 # (B, 2, L)   -> (B, 64, L)
+    h = self.relu2(self.conv2(h))                 # (B, 64, L)  -> (B, 128, L)
+    h = self.flatten(self.pool(h))                # (B, 128, L) -> (B, 128, 1) -> (B, 128)
+    h = self.dropout(self.relu3(self.fc1(h)))     # (B, 128)    -> (B, 64)
+    return self.fc2(h)                            # (B, 64)     -> (B, 3) [Logits thô]
+```
 
-Nhằm hỗ trợ nhiều kịch bản kiểm thử trong đồ án (từ chạy thử nhanh *smoke test* đến huấn luyện cơ sở và thử nghiệm thay đổi siêu tham số), các tham số huấn luyện được đọc từ tệp JSON. Bảng 2.10 trình bày bộ siêu tham số của **cấu hình cơ sở** trong `Cnn/configs/cnn_baseline.json`.
+Vai trò chức năng của từng khối và mối liên hệ giữa các tham số kiến trúc được giải thích sâu theo bốn cơ chế xử lý nối tiếp dưới đây:
 
-*Bảng 2.10 Siêu tham số huấn luyện của cấu hình cơ sở (`Cnn/configs/cnn_baseline.json`)*
+1. **Kết hợp tương quan chéo đồng pha – vuông pha ngay từ tầng `conv1` (`in_channels = 2 -> conv1_channels = 64`):**
+   Khác với việc biến đổi riêng lẻ kênh $I$ và kênh $Q$, mỗi nhân lọc thứ $c \in \{0, \dots, 63\}$ của `nn.Conv1d(2, 64, kernel_size=7)` sở hữu ma trận trọng số $W_c^{(1)} \in \mathbb{R}^{2 \times 7}$ quét đồng thời trên cả hai hàng $I$ và $Q$ tại từng vị trí trượt $l$:
+   $$h_c^{(1)}[l] = \operatorname{ReLU}\!\left(b_c^{(1)} + \sum_{m=-3}^{3} \left(W_{c,0}^{(1)}[m]\,I[l+m] + W_{c,1}^{(1)}[m]\,Q[l+m]\right)\right) \tag{2.5}$$
+   Nhờ tổng hợp tuyến tính hai thành phần trực giao trên cửa sổ lân cận $k_1 = 7$ mẫu kèm ngưỡng chỉnh lưu phi tuyến `ReLU`, tầng `conv1` đóng vai trò một họ 64 bộ dò góc pha – biên độ và đạo hàm sai phân cục bộ. Ràng buộc mã nguồn bắt buộc nhân tích chập là số lẻ (`conv1_kernel % 2 == 1`) liên kết trực tiếp với công thức đệm đối xứng `pad = (kernel - 1) // 2` và `stride = 1` để giữ chiều dài đầu ra luôn khớp chính xác bằng $L$.
+2. **Mở rộng vùng cảm thụ phi tuyến và bảo toàn độ phân giải tại tầng `conv2` (`64 -> 128, k_2 = 5`):**
+   Tầng `conv2` chiếm tỷ trọng tham số lớn nhất mạng ($41.088 / 50.499 \approx 81{,}4\%$), có nhiệm vụ tổ hợp chéo 64 đặc trưng sơ cấp thành 128 đặc trưng bậc cao. Khi ghép nối tiếp hai tầng tích chập có bước trượt bằng $1$ mà **không chèn tầng giảm mẫu `MaxPool1d` ở giữa**, vùng cảm thụ hiệu dụng (receptive field) của mỗi điểm kích hoạt tại đầu ra `relu2` mở rộng lên $R = k_1 + (k_2 - 1) = 7 + 4 = 11$ điểm liên tiếp trên chuỗi đầu vào mà không đánh mất độ phân giải vị trí:
+   - *Trên nhánh A (miền thời gian):* vùng cảm thụ 11 mẫu bao phủ xấp xỉ $1/6$ chu kỳ ký hiệu OFDM ($N_{\text{FFT}} = 64$), cho phép mạng học phân bố đỉnh – trung bình cục bộ (liên quan đến PAPR và chuyển tiếp pha) cũng như dấu vết méo biên ký hiệu khi xuất hiện ISI ở kịch bản `TH5`.
+   - *Trên nhánh B và C (miền tần số):* với kênh đa đường $N_{\text{tap}} = 8$ trên $N_{\text{FFT}} = 64$, băng thông mạch lạc của kênh trải rộng trên khoảng $N_{\text{FFT}} / N_{\text{tap}} = 8$ sóng mang con liên tiếp. Vùng cảm thụ 7 đến 11 sóng mang con nằm vừa khít trong phạm vi tương quan của đáp ứng tần số $H[k]$: ở nhánh B, `conv1` và `conv2` tận dụng sự biến thiên trơn của $H[k]$ giữa các bin kế cận để tự khử ảnh hưởng pha/biên độ kênh cục bộ và nhận diện mật độ lưới điểm; ở nhánh C (khi kênh đã được bù bởi ZF), cùng hai khối tích chập này kết hợp các hàm cắt ngưỡng `ReLU` để phân biệt mức độ phân tán mật độ điểm giữa 4 cụm của QPSK, 16 cụm của 16QAM và 64 cụm dày đặc của 64QAM.
+3. **Tổng hợp thống kê toàn khung và tính bất biến độ dài $L$ nhờ `AdaptiveAvgPool1d(1)`:**
+   Sau `relu2`, bản đồ đặc trưng có dạng $(B, 128, L)$ với $L$ thay đổi theo kịch bản ($L = 128$ ở `TH1` hoặc $L = 256$ ở `TH2`, `TH5`). Thay vì trải phẳng trực tiếp thành vector $128 \cdot L$ chiều (vốn làm số tham số tầng kế tiếp tăng vọt lên hơn một triệu và khóa cứng mô hình vào một độ dài duy nhất), khối `self.pool = nn.AdaptiveAvgPool1d(1)` thực hiện lấy trung bình cộng dọc toàn bộ chiều dài quan sát cho từng kênh đặc trưng $c \in \{0, \dots, 127\}$:
+   $$g_c = \frac{1}{L}\sum_{l=0}^{L-1} h_c^{(2)}[l] \tag{2.6}$$
+   Xét về bản chất toán học, vì $h_c^{(2)}[l]$ là các hàm phi tuyến của cặp $(I, Q)$, đại lượng $g_c$ chính là **ước lượng trung bình mẫu (empirical moment) của 128 thống kê đặc trưng phi tuyến học được trên toàn khung**. Cơ chế này mang lại đồng thời hai ưu điểm quyết định cho đồ án:
+   - *Bất biến cấu trúc tham số theo $L$:* Dù đầu vào có $L = 128$ hay $L = 256$, đầu ra sau `self.flatten` luôn là vector $(B, 128)$ cố định, cho phép **cùng một mô hình 50.499 tham số** học xen kẽ và suy luận trực tiếp trên mọi kịch bản có tích $N_{\text{FFT}} \cdot N_{\text{sym}}$ khác nhau.
+   - *Giảm phương sai nhiễu khi tăng độ dài quan sát:* Khi tăng cửa sổ từ $L = 128$ (`TH1`) lên $L = 256$ (`TH2`), sai số chuẩn của ước lượng trung bình $g_c$ giảm theo tỷ lệ $1/\sqrt{L}$, giúp ranh giới giữa hai lớp bậc cao gần nhau là 16QAM và 64QAM trở nên sắc nét hơn ở vùng SNR trung bình – cao.
+4. **Nén không gian quyết định, chống quá khớp bằng `Dropout` và tách rời `Logits` – `Softmax`:**
+   Vector thống kê 128 chiều được tầng `fc1` (`Linear(128 -> 64)`) và `relu3` chiếu sang không gian quyết định 64 chiều. Tầng `nn.Dropout(p=0.3)` ngẫu nhiên khóa $30\%$ nơ-ron trong lúc huấn luyện (`model.train()`), buộc bộ phân loại phải dựa trên tổ hợp phân tán của nhiều kênh đặc trưng thay vì phụ thuộc cực đoan vào một vài đặc trưng nhạy nhiễu của riêng một kịch bản; khi chuyển sang `model.eval()`, `Dropout` tự động trở thành phép ánh xạ đồng nhất để đầu ra suy luận hoàn toàn tất định. Cuối cùng, tầng `fc2` (`Linear(64 -> 3)`) xuất trực tiếp ba giá trị **logits thô** thay vì xác suất `Softmax`: thiết kế này cho phép hàm mục tiêu `nn.CrossEntropyLoss` tính gộp `LogSoftmax` theo mẹo ổn định số học *log-sum-exp* trong lúc học [15], trong khi phân bố xác suất `F.softmax(logits, dim=-1)` chỉ được tính tường minh ở hàm suy luận `predict()`. Toàn bộ kiến trúc cơ sở đạt đúng **50.499 tham số** (mốc gọn nhẹ hơn khoảng 5.000 tham số được giữ làm hướng thu gọn mô hình ở các thí nghiệm mở rộng).
 
-| **Thành phần** | **Giá trị cấu hình cơ sở** | **Vai trò** |
-| --- | --- | --- |
-| Hàm mất mát | `CrossEntropyLoss` (`reduction="mean"`) | Phân loại đơn nhãn ba lớp trực tiếp từ logits |
-| Bộ tối ưu | `Adam` | Cập nhật thích nghi trọng số mạng theo gradient |
-| Learning rate | `0,001` (cố định trong cấu hình cơ sở) | Bước cập nhật trọng số ban đầu |
-| Weight decay | `0,0` (hỗ trợ cấu hình $> 0$ khi mở rộng) | Hệ số điều chuẩn L2 nếu cần trong các kịch bản mở rộng |
-| Batch size | `64` (`drop_last=False`) | Số cửa sổ I/Q trong một mini-batch |
-| Số epoch tối đa | `50` | Ngân sách học tối đa cho mỗi lần chạy |
-| Dropout | `0,3` | Giảm quá khớp tại tầng ẩn kết nối đầy đủ |
-| Dừng sớm (Early stopping) | `patience = 8`, ngưỡng `min_delta = 10⁻⁴` | Dừng sớm khi `val_loss` ngừng cải thiện đáng kể |
-| Seed huấn luyện | `2026, 2027, 2028` | Đánh giá độ ổn định qua 3 lần khởi tạo và xáo trộn lô độc lập |
-| Nạp dữ liệu | `num_workers = 0` | Bảo đảm ổn định và tái lập thứ tự lô trên Windows |
+## **2.3.3 Cơ chế huấn luyện xen kẽ batch đa kịch bản và chọn `best.pt` theo trường hợp yếu nhất**
 
-Một đặc điểm thiết kế quan trọng trong `Cnn/train.py` nhằm bảo đảm so sánh công bằng tuyệt đối là **kiểm soát khởi tạo trọng số chung theo từng seed**: với mỗi seed trong danh sách, chương trình khởi tạo một bản mẫu mạng `CNN1D` duy nhất lấy trạng thái trọng số ban đầu (`initial_state_dict`), sau đó nạp cùng bộ trọng số khởi đầu này cho cả ba nhánh A, B và C trước khi đặt lại bộ sinh ngẫu nhiên và huấn luyện độc lập từng nhánh. Toàn bộ ba seed đều chạy trên cùng một phiên bản bộ dữ liệu và cùng phân chia `train/val/test`.
+Khác với cách huấn luyện từng bộ dữ liệu rời rạc (dễ dẫn tới mô hình chuyên biệt cho một cấu hình khung nhưng suy giảm mạnh khi đổi độ dài cửa sổ hoặc gặp ISI), quy trình huấn luyện trọng tâm triển khai trong `Cnn/scenario_experiment.py` (`train_scenarios`) và `Cnn/train.py` (`train_single_branch`) xây dựng **ba mô hình độc lập tương ứng với ba nhánh A, B, C; mỗi mô hình được huấn luyện chung trên cả ba kịch bản `TH1`, `TH2` và `TH5`**. Toàn bộ vòng lặp huấn luyện và chọn mô hình được thể hiện tại Hình 2.9.
 
-![Hình 2.9 Vòng lặp huấn luyện theo epoch gồm cập nhật trên tập train, đánh giá trên validation, lưu checkpoint tốt nhất và kiểm tra điều kiện dừng sớm.](../figures/Hinh_2_9_Vong_huan_luyen.png)
+![Hình 2.9 Lưu đồ huấn luyện xen kẽ batch qua ba kịch bản và chọn best.pt.](../figures/Hinh_2_9_Vong_huan_luyen.png)
 
-*Hình 2.9 Lưu đồ vòng lặp huấn luyện và lựa chọn checkpoint theo tập validation (`Cnn/train.py`). Nguyên tắc tối ưu và tách tập đối chiếu [14], [16].*
+*Hình 2.9 Lưu đồ huấn luyện xen kẽ batch và chọn `best.pt` theo Validation Macro-F1.*
 
-Quy trình cập nhật trọng số và lựa chọn checkpoint trong mỗi epoch (minh họa ở Hình 2.9 và triển khai trong `Cnn/train.py`) được thực hiện theo các bước sau:
+Trong cấu hình huấn luyện chuẩn (`TrainConfig` tại `Cnn/config.py`), cả ba nhánh đều sử dụng bộ tối ưu **Adam** [19] với tốc độ học `learning_rate = 0,001`, kích thước lô `batch_size = 64`, tối đa `max_epochs = 50`, dừng sớm với `patience = 8`, `min_delta` $= 10^{-4}$ và cùng hạt giống huấn luyện `seed = 2026`. Ba cơ chế kỹ thuật then chốt trong mã nguồn bảo đảm tính công bằng và hội tụ ổn định gồm:
 
-- **Thiết lập chế độ huấn luyện và duyệt lô (`train`):** Chuyển mô hình sang `model.train()`; duyệt từng mini-batch `(x, y)` từ `train_loader` (đã xáo trộn bằng `torch.Generator` gắn với seed hiện tại và đặt `drop_last=False`).
-- **Lan truyền thẳng và kiểm tra số học:** Xóa gradient cũ bằng `optimizer.zero_grad()`, đưa lô dữ liệu lên thiết bị tính toán (GPU CUDA hoặc CPU), tính `logits` và hàm mất mát `CrossEntropyLoss`, đồng thời kiểm tra tính hữu hạn (`torch.isfinite`) của cả giá trị mất mát lẫn gradient mọi tham số để phát hiện sớm hiện tượng tràn số.
-- **Lan truyền ngược và cập nhật trọng số:** Thực hiện `loss.backward()` và `optimizer.step()` theo thuật toán Adam. Mất mát và độ chính xác của cả epoch được tổng hợp có trọng số theo số mẫu thực tế của từng lô (bảo đảm độ chính xác khi lô cuối có kích thước nhỏ hơn `batch_size`).
-- **Đánh giá trên tập xác thực (`validation`):** Chuyển mô hình sang `model.eval()` kết hợp `torch.no_grad()` để tính `val_loss` và `val_acc` có trọng số trên toàn bộ tập validation mà không cập nhật trọng số [14].
-- **Quy tắc lưu `best.pt` và dừng sớm tách biệt:** Hệ thống luôn lưu checkpoint `best.pt` mỗi khi `val_loss` đạt mức nhỏ nhất tuyệt đối mới (`val_loss < best_val_loss`) để không bỏ lỡ trạng thái tốt nhất; trong khi đó, bộ đếm dừng sớm `epochs_no_improve` chỉ đặt lại về 0 khi mức giảm vượt ngưỡng `min_delta = 10⁻⁴` so với mốc tham chiếu, và kích hoạt dừng vòng học khi đạt `patience = 8` epoch liên tiếp không cải thiện đáng kể.
+**1. Đồng bộ điểm xuất phát trọng số giữa ba nhánh A, B, C:**
+Trước khi bước vào vòng lặp của từng nhánh với `seed = 2026`, hàm `train_scenarios` gọi `set_seed(seed)` (đặt lại đồng bộ hạt giống cho Python, NumPy, PyTorch CPU/CUDA và bật chế độ tất định `cudnn.deterministic = True`) để trích xuất cùng một từ điển trọng số khởi tạo `initial_state_dict` của `CNN1D`. Nhờ vậy, mô hình nhánh A, nhánh B và nhánh C xuất phát từ **cùng một điểm trong không gian 50.499 tham số**; mọi chênh lệch hội tụ sau huấn luyện đều phản ánh thuần túy lượng thông tin của tín hiệu đầu vào từng nhánh.
 
-Tệp `best.pt` lưu dưới dạng từ điển tensor và siêu dữ liệu nguyên thủy (không lưu nguyên đối tượng Python để bảo đảm an toàn khi nạp với `weights_only=True`), gồm: `state_dict`, `model_config`, `class_mapping`, chiều dài cửa sổ `L`, `branch`, `training_seed`, `training_config`, `best_epoch`, `best_val_loss`, `best_val_acc`, thông tin chuẩn hóa `norm_info`, dấu vân tay tập dữ liệu `dataset_fingerprint` (`SHA-256` của cả `.npz` và `_meta.json`) và phiên bản các thư viện.
+**2. Lịch lấy mẫu xen kẽ từng batch (`TH1 -> TH2 -> TH5`) với kích thước lô đồng nhất:**
+Do `TH1` có $L = 128$ còn `TH2` và `TH5` có $L = 256$, không thể ghép lẫn các mẫu khác chiều dài vào chung một tensor 3 chiều duy nhất. Tuy nhiên, nếu lấy trọn một mini-batch từ một kịch bản trong mỗi bước cập nhật, mọi mẫu trong batch đó đều có chung $L$ (tạo tensor `[64, 2, 128]` cho `TH1` hoặc `[64, 2, 256]` cho `TH2`, `TH5`), và sau tầng `AdaptiveAvgPool1d(1)` tất cả đều quy về cùng không gian gradient của 50.499 tham số. Mặt khác, khi quy mô tập `train` của ba kịch bản chênh lệch (điển hình `TH5` chỉ khảo sát kênh Rayleigh nên số mẫu bằng một nửa `TH1` và `TH2`, dẫn tới số lô tự nhiên `3360 / 64 = 52,5` không nguyên), nếu chỉ lặp lại `DataLoader` thông thường sẽ phát sinh các lô dư kích thước nhỏ lặp đi lặp lại làm tăng phương sai gradient. Trong `Cnn/train.py`, vấn đề này được giải quyết bằng cặp hàm `_scenario_stream` và `_balanced_batches`:
 
-## **2.3.4 Quy trình chạy mô phỏng và kiểm tra trên Python**
+```python
+# Trích lược cơ chế cân bằng và xen kẽ batch TH1 -> TH2 -> TH5 trong Cnn/train.py
+def _scenario_stream(loader, rounds: int, generator=None):
+    if len(loader) >= rounds or not loader.batch_size:
+        yield from loader
+        return
+    ds, n = loader.dataset, len(loader.dataset)
+    bs = min(int(loader.batch_size), n)
+    perms, total = [], 0
+    while total < rounds * bs:
+        perms.append(torch.randperm(n, generator=generator))
+        total += n
+    indices = torch.cat(perms)[: rounds * bs]
+    for idx in range(rounds):
+        chunk = indices[idx * bs : (idx + 1) * bs].tolist()
+        yield loader.collate_fn([ds[i] for i in chunk])
 
-Quy trình triển khai và thực nghiệm được tổ chức thành bốn giai đoạn nối tiếp có điều kiện nghiệm thu rõ ràng trước khi chuyển bước (Bảng 2.11). Các bước kiểm chứng vật lý và kiểm thử đơn vị đã được tự động hóa bằng `pytest` (trong `Test/` và `Cnn/tests/`) cùng các lệnh CLI của hai gói `ofdm` và `Cnn`.
+def _balanced_batches(loaders, generator=None):
+    rounds = max(map(len, loaders.values()))
+    streams = {name: iter(_scenario_stream(loader, rounds, generator)) for name, loader in loaders.items()}
+    for _ in range(rounds):
+        for name in loaders:               # Luân phiên: Batch TH1 -> Batch TH2 -> Batch TH5
+            yield next(streams[name])
+```
 
-*Bảng 2.11 Trình tự kiểm chứng và thực thi mô phỏng bằng Python*
+Trong mỗi epoch, số vòng cập nhật `rounds` được căn theo tập lớn nhất; đối với tập nhỏ hơn, `_scenario_stream` nối tiếp các hoán vị ngẫu nhiên mới (`torch.randperm` điều khiển bởi `Generator` của seed) và cắt thành `rounds` lô đầy đặn cỡ `batch_size = 64`. Cả số lô thực tế sau cân bằng (`train_batches_per_scenario`) lẫn số lô gốc một lượt duyệt (`native_batches_per_scenario`) đều được ghi vào siêu dữ liệu checkpoint và lịch sử huấn luyện. Tại mỗi bước cập nhật trong `train_one_epoch`, chương trình kiểm tra nghiêm ngặt `torch.isfinite` cho cả giá trị hàm mất mát `CrossEntropyLoss` lẫn vector đạo hàm `param.grad` trước khi gọi `optimizer.step()` để chặn sớm mọi bất ổn số học.
 
-| **Giai đoạn** | **Nội dung kiểm tra và thực thi** | **Tiêu chí đạt trước khi sang bước tiếp theo** |
-| --- | --- | --- |
-| 1. Kiểm chứng liên kết OFDM | Chạy `ofdm validate` và bộ test `Test/test_ofdm_*.py`: kiểm tra ánh xạ/giải ánh xạ, IFFT/FFT trực chuẩn, CP, LS–ZF không nhiễu và phương sai AWGN. | Không nhiễu đạt $\text{BER} = 0$, sai số $|Y - H \cdot X| < 10^{-12}$, $\text{NMSE} < 10^{-14}$; phương sai nhiễu I/Q khớp lý thuyết. |
-| 2. Sinh và kiểm định bộ dữ liệu | Sinh bộ nhỏ (`smoke`/`demo`) và bộ nghiên cứu (`full`); chạy `Cnn inspect-data` kiểm tra định dạng, phân bố và tách tập. | Không trùng `frame_id` giữa `train/val/test`; đúng kích thước $N \times 2 \times L$, kiểu `float32`; công suất RMS $\approx 1$; không giá trị `NaN`/`Inf`. |
-| 3. Kiểm thử đường ống học (Smoke test) | Chạy huấn luyện ngắn (ví dụ `Cnn/configs/cnn_smoke.json`) và bộ test `Cnn/tests/test_cnn_*.py`: kiểm tra forward/backward, lưu và nạp `best.pt`, đánh giá `evaluate`. | Loss và gradient hữu hạn; checkpoint nạp lại khớp dấu vân tay `SHA-256` và tái lập đúng kết quả đánh giá. |
-| 4. Thực nghiệm khảo sát chính thức | Khóa phiên bản tập dữ liệu, cấu hình và tập test; chạy đầy đủ các nhánh A, B, C qua nhiều seed và tổng hợp kết quả. | Đầy đủ `best.pt`, lịch sử học, tệp dự đoán, chỉ số theo kênh/SNR và bảng so sánh đa seed để phân tích ở Chương 3. |
+**3. Chọn checkpoint `best.pt` theo Macro-F1 của kịch bản yếu nhất (*Worst-case Validation Macro-F1*):**
+Cuối mỗi epoch, bộ trọng số vừa học xong được chuyển sang `model.eval()` (trong ngữ cảnh `torch.no_grad()`) để hàm `_validation_metrics` đo độc lập Loss, Accuracy và chỉ số cân bằng lớp **Macro-F1** trên từng tập xác thực `val_TH1`, `val_TH2` và `val_TH5`:
 
-Do hệ thống cho phép tùy biến kịch bản dữ liệu và cấu hình huấn luyện, ma trận thí nghiệm tại Bảng 2.12 trình bày **kịch bản khảo sát cơ sở** triển khai trực tiếp theo `ofdm/configs/ofdm_baseline.json` và `Cnn/configs/cnn_baseline.json`. Trong kịch bản cơ sở này, mỗi mô hình nhánh được huấn luyện trên tập dữ liệu hỗn hợp gồm cả hai điều kiện kênh AWGN và Rayleigh (3 nhánh × 3 seed = 9 lượt chạy), sau đó mô-đun đánh giá tự động tính kết quả tổng hợp lẫn tách riêng cho từng kênh AWGN và Rayleigh tại mọi mức SNR. Ngoài kịch bản cơ sở này, cùng đường ống chương trình cũng hỗ trợ các bài kiểm thử mở rộng trong Chương 3 như: sinh hai tập dữ liệu tách riêng AWGN và Rayleigh để huấn luyện riêng biệt theo từng kênh (18 lượt chạy), thay đổi quy mô số khung, mở rộng/thu hẹp dải SNR hoặc tinh chỉnh kiến trúc và siêu tham số CNN.
+```python
+# Trích lược quy tắc chấm điểm epoch và lưu best.pt trong Cnn/train.py (train_single_branch)
+scenario_metrics = {
+    name: _validation_metrics(model, loader, criterion, device, K)
+    for name, loader in val_loaders.items()
+}
+scores = [m["macro_f1"] for m in scenario_metrics.values()]
+rank = (min(scores), sum(scores) / len(scores))   # (Worst Macro-F1, Mean Macro-F1)
 
-*Bảng 2.12 Ma trận thí nghiệm của kịch bản khảo sát cơ sở*
+if rank > best_rank:
+    best_rank = rank
+    best_epoch = epoch
+    best_model_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+```
 
-| **Cấu hình kịch bản** | **Nhánh huấn luyện độc lập** | **Tập seed huấn luyện** | **Số lượt chạy** | **Phạm vi đánh giá trên tập test** |
-| --- | --- | --- | --- | --- |
-| Cơ sở đa kênh (AWGN + Rayleigh trong cùng bộ dữ liệu, 16 mức SNR từ $-10$ đến $20\text{ dB}$) | A, B và C (khởi tạo cùng trọng số ban đầu theo từng seed) | `2026, 2027, 2028` | 9 (3 nhánh × 3 seed) | Tổng hợp toàn tập; tách riêng kênh AWGN; tách riêng kênh Rayleigh; đường cong theo từng mức SNR |
+Việc so sánh bộ đôi từ điển `rank = (F1_worst, F1_mean)` hiện thực hóa chính xác nguyên tắc **tối ưu hóa ngưỡng sàn bền vững (max-min)**: một epoch đạt điểm thành phần `85% / 84% / 70%` có điểm chọn `70%` sẽ vượt qua epoch đạt `90% / 88% / 55%` (điểm chọn `55%`), ngăn mô hình hy sinh kịch bản khó có ISI (`TH5`) để đổi lấy mức tăng nhỏ trên kịch bản dễ (`TH1`, `TH2`). Khi hai epoch có cùng `F1_worst` (ví dụ khi kịch bản `TH5` đã chạm trần vật lý do ISI), thành phần thứ hai `F1_mean` tự động đóng vai trò tiêu chí phá hòa ưu tiên mô hình có trung bình ba kịch bản cao hơn. Đồng thời, chương trình tách biệt điều kiện lưu `best.pt` (luôn cập nhật ngay khi `rank > best_rank`) với điều kiện đặt lại bộ đếm dừng sớm `epochs_no_improve` (yêu cầu mức tăng của `F1_worst`, hoặc của `F1_mean` khi `F1_worst` không giảm, phải vượt ngưỡng lọc nhiễu `min_delta` $= 10^{-4}$ trong vòng `patience = 8` epoch).
 
-Trong mọi phép đối chiếu giữa nhánh A, B và C, mô-đun `Cnn/evaluate.py` tự động kiểm tra ràng buộc bắt buộc: các mô hình được so sánh phải đánh giá trên **cùng thứ tự `frame_id`, cùng tập nhãn thật, cùng ánh xạ lớp, cùng tập seed và cùng kiến trúc mô hình**, loại bỏ nguy cơ so sánh khập khiễng giữa các lần chạy khác nhau.
+Tệp `best.pt` của mỗi nhánh được đóng gói an toàn từ các kiểu dữ liệu nguyên thủy và `state_dict` (tương thích `torch.load(..., weights_only=True)`), lưu giữ đầy đủ cấu hình kiến trúc `model_config`, nhánh thu, `training_seed`, `best_epoch`, điểm validation của từng kịch bản (`best_validation_by_scenario`) và từ điển truy vết ba bộ dữ liệu `scenario_datasets` (gồm cả `window_length` và mã băm `SHA-256`). Toàn bộ chuỗi KPI qua các epoch được xuất riêng ra `history.json` và `history.csv` để vẽ đường cong hội tụ.
 
-## **2.3.5 Suy luận và lưu kết quả mô phỏng**
+## **2.3.4 Đánh giá ma trận 3×3, suy luận tách rời nhánh – kịch bản và đối chiếu bộ thu**
 
-Ở giai đoạn suy luận và đánh giá kiểm thử, chương trình nạp đúng tệp `best.pt` của nhánh khảo sát và kiểm chứng tính tương thích dữ liệu trước khi dự đoán. Quy trình nạp mô hình và suy luận trên một cửa sổ hoặc lô I/Q mới (triển khai qua `load_model_checkpoint` trong `Cnn/evaluate.py` và `predict`, `normalize_raw_iq` trong `Cnn/model.py`) gồm các bước sau:
+Sau khi hoàn tất huấn luyện cho ba nhánh A, B và C, hệ thống thu được **3 tệp checkpoint cố định** (`branch_A/seed_2026/best.pt`, `branch_B/seed_2026/best.pt`, `branch_C/seed_2026/best.pt`). Ở giai đoạn đánh giá cuối cùng (`evaluate_scenarios` trong `Cnn/scenario_experiment.py` gọi tới `evaluate_single_checkpoint` trong `Cnn/evaluate.py`), trọng số của từng checkpoint được đóng băng hoàn toàn và kiểm thử lần lượt trên cả ba tập `test` độc lập của `TH1`, `TH2` và `TH5`, tạo thành **ma trận 9 kết quả kiểm thử** theo Bảng 2.6.
 
-- **Nạp checkpoint an toàn:** Tải tệp `best.pt` với `weights_only=True` lên thiết bị đích, xác thực cấu trúc `model_config`, `state_dict` và `class_mapping`, khởi tạo lại đối tượng `CNN1D` đúng cấu hình đã lưu, nạp trọng số và chuyển sang chế độ `model.eval()`.
-- **Kiểm chứng nguồn dữ liệu (khi đánh giá thực nghiệm):** Đối chiếu dấu vân tay `SHA-256` của cả tệp `.npz` lẫn `_meta.json`, kiểm tra chiều dài cửa sổ `L`, ánh xạ lớp và quy tắc chuẩn hóa RMS (`norm_epsilon`) khớp hoàn toàn với thông tin lưu trong checkpoint.
-- **Chuẩn bị tensor đầu vào đúng quy ước:** Nếu dữ liệu lấy từ bộ `.npz` của chuỗi OFDM thì đưa trực tiếp dạng `(2, L)` hoặc `(B, 2, L)` vì đã được chuẩn hóa RMS; nếu là chuỗi phức hoặc mảng I/Q thô bên ngoài thì gọi `normalize_raw_iq` đúng một lần trước khi đưa vào `predict` để tránh chuẩn hóa lặp. Kiểm tra toàn bộ phần tử đều hữu hạn.
-- **Thực thi suy luận và hậu xử lý:** Chạy truyền thẳng bên trong khối `torch.inference_mode()` để nhận vector `logits`, áp dụng hàm `Softmax` để lấy phân bố điểm xác suất giữa ba lớp và chọn chỉ số lớp dự đoán theo `argmax`, sau đó ánh xạ ngược sang tên điều chế (`QPSK`, `16QAM`, `64QAM`) theo `class_mapping` lưu trong checkpoint. Nhãn thật tuyệt đối không tham gia vào đường suy luận.
+*Bảng 2.6 Ma trận đánh giá kiểm thử 3×3 từ 3 checkpoint nhánh trên 3 tập test kịch bản*
 
-Cần lưu ý rằng các giá trị Softmax phản ánh mức độ ưu tiên tương đối trong tập ba lớp đã học, không tự động trở thành xác suất đã hiệu chuẩn; khi gặp tín hiệu ngoài tập ba lớp, mô hình vẫn gán vào một trong ba lớp do thiết kế phân loại tập đóng.
+| **Checkpoint nhánh (đóng băng trọng số)** | **Tập kiểm thử `TH1` ($L = 128$, không ISI)** | **Tập kiểm thử `TH2` ($L = 256$, không ISI)** | **Tập kiểm thử `TH5` ($L = 256$, Rayleigh có ISI)** |
+| --- | --- | --- | --- |
+| **CNN Nhánh A (`best.pt`)** | Nhánh A trên Test TH1 | Nhánh A trên Test TH2 | Nhánh A trên Test TH5 |
+| **CNN Nhánh B (`best.pt`)** | Nhánh B trên Test TH1 | Nhánh B trên Test TH2 | Nhánh B trên Test TH5 |
+| **CNN Nhánh C (`best.pt`)** | Nhánh C trên Test TH1 | Nhánh C trên Test TH2 | Nhánh C trên Test TH5 |
 
-Toàn bộ kết quả của một lượt huấn luyện và đánh giá được lưu có cấu trúc trong `outputs/cnn/<tên_thí_nghiệm>/` theo Bảng 2.13 để phục vụ trực tiếp cho việc vẽ biểu đồ và phân tích ở Chương 3.
+Trong cả ba ô trên cùng một hàng của Bảng 2.6, chương trình nạp **đúng cùng một bộ trọng số `best.pt`**: trước khi chạy suy luận, hàm `_verify_dataset_identity` đối chiếu mã băm `SHA-256` của tệp `.npz` và `_meta.json` tương ứng với kịch bản đang chấm trong `scenario_datasets` của checkpoint, xác nhận khớp thứ tự lớp và hằng số `norm_epsilon`. Kết quả của từng ô trong 9 tổ hợp được tổng hợp đầy đủ gồm Accuracy toàn cục, Macro-F1 (quy ước `zero_division = 0` [17]), Precision/Recall/F1 từng lớp, ma trận nhầm lẫn (hàng là nhãn thật, cột là nhãn dự đoán, cả tổng hợp lẫn tách riêng kênh AWGN/Rayleigh) và đường cong Accuracy theo từng mức SNR, xuất đồng thời ra `scenario_evaluation.json` và `scenario_evaluation.csv` phục vụ lập bảng và biểu đồ ở Chương 3.
 
-*Bảng 2.13 Các tệp kết quả lưu trữ tự động cho mỗi thí nghiệm (`Cnn/train.py` và `Cnn/evaluate.py`)*
+**Cơ chế suy luận đơn khung tách rời Nhánh – Kịch bản và đối chiếu Bộ thu mù:**
+Khi áp dụng vào nhận dạng một khung tín hiệu thực tế hoặc đối chiếu trên giao diện Web (`run_receiver_comparison` trong `Web/backend/services/cnn_service.py` và `build_activation_trace` trong `cnn_activation_service.py`), hệ thống tách bạch hoàn toàn hai lựa chọn:
 
-| **Vị trí & Tệp kết quả** | **Nội dung và mục đích sử dụng** |
-| --- | --- |
-| `effective_config.json`, `dataset_manifest.json`, `training_summary.json` | Cấu hình huấn luyện hiệu lực, dấu vân tay và danh sách `frame_id` của từng tập dữ liệu, tóm tắt kết quả tốt nhất các nhánh/seed. |
-| `branch_<X>/seed_<S>/best.pt` | Trọng số tại epoch có `val_loss` thấp nhất kèm `model_config`, ánh xạ lớp, quy tắc chuẩn hóa và dấu vân tay dataset. |
-| `branch_<X>/seed_<S>/history.csv`, `history.json`, `training_curves.png` | Lịch sử từng epoch gồm `train_loss`, `train_acc`, `val_loss`, `val_acc`, `lr`, thời gian thực thi và biểu đồ hội tụ. |
-| `branch_<X>/seed_<S>/run_metadata.json` | Trạng thái chạy, thiết bị, thời gian huấn luyện, số mẫu và danh sách `frame_id` của tập `train`/`val`. |
-| `branch_<X>/seed_<S>/predictions_<split>.csv` | Dự đoán chi tiết từng khung: `branch`, `seed`, `frame_id`, nhãn thật, nhãn dự đoán, mức SNR, loại kênh và xác suất từng lớp. |
-| `branch_<X>/seed_<S>/metrics_<split>.json`, `metrics_by_group_<split>.csv` | Accuracy tổng thể, Macro-F1, các mốc cơ sở (ngẫu nhiên $1/3$ và lớp đa số từ `train`), Accuracy theo từng mức SNR và từng kênh. |
-| `branch_<X>/seed_<S>/confusion_matrix_{raw,norm}_<split>[_<kênh>].csv/.png` | Ma trận nhầm lẫn dạng số đếm và chuẩn hóa theo hàng (tổng thể và tách riêng từng kênh), dùng để suy ra Precision/Recall/F1 từng lớp. |
-| `summary_comparison_<split>.csv`, `summary_aggregate_<split>.{csv,json}`, `accuracy_vs_snr_*.png` | Bảng đối chiếu chi tiết từng `(nhánh, seed)`, tổng hợp trung bình và độ lệch chuẩn qua các seed, cùng biểu đồ Accuracy–SNR so sánh A, B và C. |
+1. **Chọn nhánh (`branch` $\in \{A, B, C\}$):** quyết định nạp checkpoint `best.pt` nào và trích xuất tín hiệu ở tầng DSP nào của máy thu.
+2. **Chọn kịch bản hoặc bộ dữ liệu (`TH1`, `TH2`, `TH5` hoặc tùy chỉnh):** quyết định nạp cấu hình vật lý `OFDMConfig` đã lưu của kịch bản đó ($N_{\text{FFT}}$, $N_{\text{CP}}$, $N_{\text{sym}}$, `allow_isi`, loại kênh) để sinh/đọc khung thu và tạo cửa sổ có độ dài $L$ tương ứng. Bộ kiểm tra đầu vào đối chiếu $L$ của khung với tập `{source["window_length"]}` đã ghi nhận trong checkpoint; đối với tensor lấy từ `.npz` chương trình đưa thẳng vào mô hình, còn đối với chuỗi mẫu thô mới thu bên ngoài hàm `normalize_raw_iq` được gọi đúng một lần như quy ước tại mục 2.2.2 rồi thực thi truyền thẳng trong khối `torch.inference_mode()`.
 
-**Tổng hợp chỉ số và phạm vi đo thời gian.** Các chỉ số Accuracy, Macro-F1, ma trận nhầm lẫn (lớp thật theo hàng, lớp dự đoán theo cột) cùng Precision, Recall và F1 từng lớp suy ra từ ma trận nhầm lẫn được tính thống nhất theo mục 1.3.7 [17], áp dụng quy ước `zero_division=0` cho Macro-F1 và gắn `N/A` cho hàng ma trận nhầm lẫn không có mẫu. Khi chạy nhiều seed trên cùng tập test, hệ thống tự động tính giá trị trung bình và độ lệch chuẩn giữa các seed (`summary_aggregate_<split>.json`) để đánh giá độ ổn định của quá trình huấn luyện. Ngoài ra, hàm `benchmark_latency` trong `Cnn/model.py` hỗ trợ đo thời gian suy luận theo phạm vi rõ ràng được phân tách tại Bảng 2.14.
+Trên cùng một khung thu mô phỏng có lưu chuỗi bit phát gốc `tx_bits`, dịch vụ `run_receiver_comparison` đặt cạnh nhau hai luồng khôi phục dữ liệu: **Bộ thu truyền thống** (phải giả định trước một loại điều chế để giải ánh xạ `raw_C`) và **Bộ thu mù tích hợp CNN** (dùng nhãn điều chế do CNN dự đoán để tự động chọn bộ giải ánh xạ `demodulate_symbols(raw_C, predicted_mod)` rồi đo tỷ lệ lỗi bit `ber_after_cnn`). Phép đối chiếu này làm nổi bật mối quan hệ thực tiễn giữa nhận dạng và giải điều chế: nếu bộ thu truyền thống giả định sai bậc điều chế, luồng bit khôi phục hoàn toàn sai lệch độ dài hoặc nhiễu loạn; trong khi đó CNN cho phép tự động mở khóa đúng bộ giải ánh xạ mà không tốn tài nguyên báo hiệu điều chế đường xuống, đồng thời chỉ rõ giới hạn vật lý rằng nhận dạng đúng nhãn điều chế là điều kiện cần nhưng tỷ lệ lỗi bit cuối cùng vẫn phụ thuộc mức SNR và méo kênh tại nhánh C.
 
-*Bảng 2.14 Phạm vi các phép đo thời gian thực thi trong hệ thống*
-
-| **Phép đo** | **Mốc bắt đầu và kết thúc** | **Thông tin cần ghi nhận kèm theo** |
-| --- | --- | --- |
-| Thời gian suy luận CNN (`benchmark_latency`) | Từ tensor đã chuẩn bị sẵn trên thiết bị đến đầu ra `logits` (không gồm xử lý tín hiệu OFDM). | `batch_size = 1`, thiết bị (`cpu`/`cuda`), số lượt làm nóng (`num_warmup`), số lượt đo (`num_runs`), trung bình và các phân vị p50/p95/p99. |
-| Thời gian xử lý toàn nhánh | Từ khung thu đã căn chỉnh đến quyết định lớp của CNN (gồm các bước xử lý riêng của nhánh A, B hoặc C). | Tách CP, FFT, ước lượng/cân bằng (nếu là B/C), chuẩn hóa RMS và suy luận CNN. |
-| Thời gian huấn luyện (`total_training_time_sec`) | Từ lúc bắt đầu vòng epoch 1 đến khi hoàn tất hoặc kích hoạt dừng sớm. | Số epoch thực tế đã chạy, kích thước tập train/val, thiết bị tính toán. |
-
-Khi đo độ trễ trên GPU CUDA, chương trình thực hiện chạy làm nóng (mặc định 20 lượt) và gọi đồng bộ `torch.cuda.synchronize()` tại cả mốc bắt đầu và kết thúc của từng lượt đo (mặc định 100 lượt) để ghi nhận chính xác thời gian thực thi. Như đã lưu ý tại mục 1.3.7 và 2.1.4, trường `ber_C` trong siêu dữ liệu dữ liệu là oracle BER dùng kiểm chứng liên kết khi biết trước điều chế phát, không thay thế các chỉ số phân loại điều chế của CNN.
+Cuối cùng, để đánh giá chi phí tính toán thực tế giữa ba nhánh, mô-đun `Cnn/model.py` cung cấp hai hàm đo thời gian bổ trợ nhau (có giai đoạn chạy làm nóng `warmup` và đồng bộ `torch.cuda.synchronize()` khi đo trên GPU): hàm `benchmark_latency` chỉ đo riêng thời gian lan truyền thẳng qua mạng `CNN1D`, còn hàm `benchmark_branch_pipeline_latency` đo trọn vẹn độ trễ toàn nhánh từ lúc nhận khung thu đã đồng bộ đến khi ra quyết định điều chế (bao gồm tách CP ở nhánh A; cộng thêm FFT ở nhánh B; và cộng thêm FFT preamble, ước lượng LS cùng cân bằng ZF ở nhánh C), cung cấp cơ sở định lượng đầy đủ để đánh giá đánh đổi độ chính xác – độ trễ tại Chương 3.
 
 # **2.4 Kết luận chương**
 
-Chương 2 đã hoàn thiện thiết kế và hiện thực bằng Python toàn bộ hệ thống mô phỏng liên kết OFDM và nhận dạng điều chế bằng mạng CNN 1D cho ba lớp QPSK, 16QAM và 64QAM. Ba biểu diễn tín hiệu I/Q tại nhánh A (miền thời gian trước FFT), nhánh B (miền tần số sau FFT) và nhánh C (miền tần số sau ước lượng LS và cân bằng ZF có điều hòa) được trích xuất đồng bộ từ cùng một khung thu, chuẩn hóa năng lượng RMS về mức đơn vị thành tensor kích thước $2 \times L$ và phân chia chặt chẽ theo `frame_id` nhằm loại bỏ rò rỉ dữ liệu.
+Chương 2 đã xây dựng hoàn chỉnh từ kiến trúc hệ thống đến mã nguồn thực thi bằng Python cho bài toán nhận dạng điều chế tự động ba lớp QPSK, 16QAM và 64QAM trong liên kết OFDM băng gốc. Ở phía xử lý tín hiệu và dữ liệu, hệ thống trích xuất đồng bộ ba biểu diễn A (miền thời gian sau bỏ CP), B (miền tần số trước cân bằng) và C (miền tần số sau ước lượng LS và cân bằng ZF có điều hòa) trên cùng khung thu, chuẩn hóa năng lượng RMS bằng hệ số vô hướng chung bảo toàn hình học I/Q và tổ chức thành ba kịch bản chuẩn có thể tùy biến (`TH1` cơ sở $L=128$, `TH2` mở rộng cửa sổ $L=256$, `TH5` kênh Rayleigh có ISI với $N_{\text{CP}}=4, L=256$) đảm bảo phân tách chặt chẽ `train/validation/test` theo `frame_id`.
 
-Trên giao diện dữ liệu đã chuẩn hóa, chương đã xây dựng kiến trúc mạng `CNN1D` cơ sở (hai khối tích chập kết hợp gộp trung bình toàn cục và bộ phân loại có Dropout, tổng cộng 50.499 tham số học), quy trình huấn luyện công bằng với khởi tạo trọng số chung theo từng seed, cơ chế dừng sớm – lưu checkpoint an toàn có kiểm chứng dấu vân tay dữ liệu, cùng hệ thống xuất kết quả và đo độ trễ tự động. Toàn bộ chuỗi xử lý OFDM và CNN được tham số hóa linh hoạt, cho phép triển khai từ cấu hình cơ sở đến nhiều kịch bản kiểm thử mở rộng khác nhau; các kết quả thực nghiệm, phân tích ma trận nhầm lẫn và so sánh hiệu năng ba nhánh theo kênh và SNR sẽ được trình bày chi tiết trong Chương 3.
+Ở phía mô hình học sâu, kiến trúc `CNN1D` (50.499 tham số) kết hợp hai khối tích chập trích xuất tương quan cục bộ $I/Q$ với tầng gộp thống kê toàn khung `AdaptiveAvgPool1d(1)` bất biến độ dài $L$, cho phép huấn luyện một mô hình duy nhất trên mỗi nhánh học xen kẽ từng batch từ cả ba kịch bản và tuyển chọn checkpoint `best.pt` theo Macro-F1 của kịch bản yếu nhất. Toàn bộ quy trình tạo/chọn dữ liệu, huấn luyện, đóng băng đánh giá ma trận 3×3 (3 checkpoint × 3 tập test = 9 kết quả kiểm thử), đo độ trễ toàn nhánh và đối chiếu bộ thu mù đã được tích hợp đồng bộ trên cả CLI lẫn giao diện Web và vượt qua đầy đủ bộ kiểm thử tự động, sẵn sàng phục vụ các thực nghiệm định lượng và phân tích chuyên sâu tại Chương 3.

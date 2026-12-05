@@ -11,13 +11,14 @@
  *   while Branches B and C are plotted as 1:1 I/Q constellations with `reference_in_normalized_coords`.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { CollapsibleSection } from '../components/CollapsibleSection';
 import { ExportMenu } from '../components/ExportMenu';
 import { PlotView } from '../components/PlotView';
+import { DatasetGenerator } from '../components/DatasetGenerator';
 import type {
-  DatasetEstimate,
+  DatasetFrameListItem,
   DatasetFrameView,
   DatasetRecord,
   OFDMConfigData,
@@ -47,17 +48,6 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
   onDatasetsChanged,
   onRunCompleted,
 }) => {
-  // Generator Form
-  const [datasetName, setDatasetName] = useState<string>('ofdm_amr_dataset');
-  const [snrMode, setSnrMode] = useState<'demo' | 'full' | 'custom'>('demo');
-  const [customSnrStr, setCustomSnrStr] = useState<string>('0, 5, 10, 15, 20');
-  const [framesPerCondition, setFramesPerCondition] = useState<number>(10);
-  const [selectedChannels, setSelectedChannels] = useState<string[]>(['awgn', 'rayleigh']);
-
-  // Live Estimate
-  const [estimate, setEstimate] = useState<DatasetEstimate | null>(null);
-  const [estimateError, setEstimateError] = useState<string | null>(null);
-
   // Upload / Path Validation
   const [uploadNpzFile, setUploadNpzFile] = useState<File | null>(null);
   const [uploadMetaFile, setUploadMetaFile] = useState<File | null>(null);
@@ -67,6 +57,18 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
   const [selectedDatasetId, setSelectedDatasetId] = useState<string>('');
   const [frameIdInput, setFrameIdInput] = useState<number>(0);
   const [frameView, setFrameView] = useState<DatasetFrameView | null>(null);
+  const [frameFilters, setFrameFilters] = useState<{
+    datasetId: string;
+    mod: string;
+    channel: string;
+    snr: string;
+    split: string;
+  }>({ datasetId: '', mod: '', channel: '', snr: '', split: '' });
+  const [matchingFrames, setMatchingFrames] = useState<DatasetFrameListItem[]>([]);
+  const [totalMatchingFrames, setTotalMatchingFrames] = useState<number | null>(null);
+  const [showRefConstellation, setShowRefConstellation] = useState<boolean>(true);
+  const [sameAxisRange, setSameAxisRange] = useState<boolean>(true);
+  const inspectSeqRef = useRef<number>(0);
 
   // Status
   const [busy, setBusy] = useState<string | null>(null);
@@ -76,104 +78,107 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
   const selectedDataset: DatasetRecord | null =
     datasets.find((d) => d.dataset_id === selectedDatasetId) || datasets[0] || null;
 
+  const effectiveFilters =
+    selectedDataset && frameFilters.datasetId === selectedDataset.dataset_id
+      ? frameFilters
+      : {
+          datasetId: selectedDataset?.dataset_id || '',
+          mod: '',
+          channel: '',
+          snr: '',
+          split: '',
+        };
+
+  const updateFrameFilter = (
+    patch: Partial<{ mod: string; channel: string; snr: string; split: string }>
+  ) => {
+    if (!selectedDataset) return;
+    setFrameFilters({
+      ...effectiveFilters,
+      ...patch,
+      datasetId: selectedDataset.dataset_id,
+    });
+  };
+
+  const resetFrameFilters = (targetDatasetId?: string) => {
+    const dsId = targetDatasetId ?? selectedDataset?.dataset_id ?? '';
+    setFrameFilters({ datasetId: dsId, mod: '', channel: '', snr: '', split: '' });
+  };
+
   useEffect(() => {
     if (!selectedDatasetId && datasets.length > 0) {
       setSelectedDatasetId(datasets[0].dataset_id);
     }
   }, [datasets, selectedDatasetId]);
 
-  // Recompute dataset estimate whenever generator parameters change
-  useEffect(() => {
-    const customList =
-      snrMode === 'custom'
-        ? customSnrStr
-            .split(',')
-            .map((s) => Number(s.trim()))
-            .filter((n) => !Number.isNaN(n))
-        : null;
-
-    apiClient
-      .estimateDataset({
-        config: activeConfig,
-        num_frames_per_condition: Math.max(1, Number(framesPerCondition)),
-        snr_mode: snrMode,
-        custom_snr_list: customList,
-        channel_types: selectedChannels,
-      })
-      .then((est) => {
-        setEstimate(est);
-        setEstimateError(null);
-      })
-      .catch((err) => {
-        setEstimateError(err.message);
-      });
-  }, [activeConfig, snrMode, customSnrStr, framesPerCondition, selectedChannels]);
-
-  // Load frame preview when selectedDataset or frameIdInput changes
+  // Load frame preview by explicit frame_id
   const handleInspectFrame = async (dsId?: string, fId?: number) => {
     const targetDs = dsId || selectedDataset?.dataset_id;
     const targetFrame = fId !== undefined ? fId : frameIdInput;
     if (!targetDs) return;
+    const reqSeq = ++inspectSeqRef.current;
     setErrorMessage(null);
     try {
       const view = await apiClient.getDatasetFrame(targetDs, Number(targetFrame));
-      setFrameView(view);
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Không thể tải khung từ bộ dữ liệu.');
-    }
-  };
-
-  useEffect(() => {
-    if (selectedDataset) {
-      const minFrame = selectedDataset.summary?.frame_id_min ?? 0;
-      setFrameIdInput(minFrame);
-      handleInspectFrame(selectedDataset.dataset_id, minFrame);
-    }
-  }, [selectedDataset?.dataset_id]);
-
-  const handleGenerateDataset = async () => {
-    if (selectedChannels.length === 0) {
-      setErrorMessage('Vui lòng chọn ít nhất một kênh truyền.');
-      return;
-    }
-    const customList =
-      snrMode === 'custom'
-        ? customSnrStr
-            .split(',')
-            .map((s) => Number(s.trim()))
-            .filter((n) => !Number.isNaN(n))
-        : null;
-
-    setBusy('generate');
-    setErrorMessage(null);
-    setStatusMessage(null);
-    try {
-      const { run } = await apiClient.createJob(
-        'dataset_generate',
-        {
-          config: activeConfig,
-          dataset_name: datasetName.trim() || 'ofdm_dataset',
-          num_frames_per_condition: Number(framesPerCondition),
-          snr_mode: snrMode,
-          custom_snr_list: customList,
-          channel_types: selectedChannels,
-        },
-        true
-      );
-      onRunCompleted(run);
-      await onDatasetsChanged();
-      if (run.dataset_id) {
-        setSelectedDatasetId(run.dataset_id);
+      if (reqSeq === inspectSeqRef.current) {
+        setFrameView(view);
       }
-      setStatusMessage(
-        `Đã tạo bộ dữ liệu thành công (${run.metrics?.total_samples ?? ''} khung).`
-      );
     } catch (err: any) {
-      setErrorMessage(err.message || 'Lỗi khi tạo bộ dữ liệu.');
-    } finally {
-      setBusy(null);
+      if (reqSeq === inspectSeqRef.current) {
+        setErrorMessage(err.message || 'Không thể tải khung từ bộ dữ liệu.');
+      }
     }
   };
+
+  // Query matching frames whenever dataset or condition filters change
+  useEffect(() => {
+    inspectSeqRef.current++;
+    setFrameView(null);
+    setMatchingFrames([]);
+    setTotalMatchingFrames(null);
+    if (!selectedDataset) return;
+    let cancelled = false;
+    const dsId = selectedDataset.dataset_id;
+    const minFrame = selectedDataset.summary?.frame_id_min ?? 0;
+
+    apiClient
+      .listDatasetFrames(dsId, {
+        mod_type: effectiveFilters.mod || undefined,
+        channel_type: effectiveFilters.channel || undefined,
+        snr_db: effectiveFilters.snr !== '' ? Number(effectiveFilters.snr) : undefined,
+        split: effectiveFilters.split || undefined,
+        limit: 500,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setMatchingFrames(res.items || []);
+        setTotalMatchingFrames(res.total_matching);
+        if (res.items && res.items.length > 0) {
+          const firstFid = res.items[0].frame_id;
+          setFrameIdInput(firstFid);
+          handleInspectFrame(dsId, firstFid);
+        } else {
+          setFrameView(null);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setMatchingFrames([]);
+        setTotalMatchingFrames(null);
+        setFrameIdInput(minFrame);
+        handleInspectFrame(dsId, minFrame);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedDataset?.dataset_id,
+    effectiveFilters.mod,
+    effectiveFilters.channel,
+    effectiveFilters.snr,
+    effectiveFilters.split,
+  ]);
 
   const handleUploadDataset = async () => {
     if (!uploadNpzFile) {
@@ -216,12 +221,6 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
     }
   };
 
-  const toggleChannel = (ch: string) => {
-    setSelectedChannels((prev) =>
-      prev.includes(ch) ? prev.filter((c) => c !== ch) : [...prev, ch]
-    );
-  };
-
   const formatSnrSummary = (snrs?: number[]): string => {
     if (!snrs || snrs.length === 0) return '—';
     if (snrs.length <= 4) return `${snrs.join(', ')} dB`;
@@ -235,156 +234,10 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
     <div className="workbench-layout">
       {/* LEFT PANEL: Generator & External Validator */}
       <div className="control-panel">
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h3 className="card-title">Tạo tập dữ liệu 3 nhánh A / B / C</h3>
-              <p className="card-subtitle">
-                Thiết lập điều kiện phát - kênh - thu, ước tính dung lượng và đóng gói tệp .npz
-              </p>
-            </div>
-          </div>
-
-          <div className="form-group">
-            <label className="form-label">Tên tập dữ liệu</label>
-            <input
-              type="text"
-              className="form-input"
-              value={datasetName}
-              onChange={(e) => setDatasetName(e.target.value)}
-            />
-          </div>
-
-          <div className="form-group">
-            <label className="form-label">Chế độ dải SNR</label>
-            <select
-              className="form-select"
-              value={snrMode}
-              onChange={(e) => setSnrMode(e.target.value as 'demo' | 'full' | 'custom')}
-            >
-              <option value="demo">Demo nhanh (0, 10, 20 dB — 3 mức)</option>
-              <option value="full">Đầy đủ (-10 đến 20 dB, bước 2 dB — 16 mức)</option>
-              <option value="custom">Tùy chỉnh danh sách SNR</option>
-            </select>
-          </div>
-
-          {snrMode === 'custom' && (
-            <div className="form-group">
-              <label className="form-label">Danh sách SNR tùy chỉnh (dB)</label>
-              <input
-                type="text"
-                className="form-input mono"
-                value={customSnrStr}
-                onChange={(e) => setCustomSnrStr(e.target.value)}
-              />
-            </div>
-          )}
-
-          <div className="form-group">
-            <label className="form-label">Số khung mỗi điều kiện (điều chế × kênh × SNR)</label>
-            <input
-              type="number"
-              min="1"
-              max="5000"
-              className="form-input mono"
-              value={framesPerCondition}
-              onChange={(e) => setFramesPerCondition(Number(e.target.value))}
-            />
-          </div>
-
-          <div className="form-group">
-            <label className="form-label">Kênh truyền đưa vào dữ liệu</label>
-            <div style={{ display: 'flex', gap: 14, marginTop: 4, flexWrap: 'wrap' }}>
-              {activeConfig.channel_types.map((ch) => (
-                <label key={ch} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input
-                    type="checkbox"
-                    checked={selectedChannels.includes(ch)}
-                    onChange={() => toggleChannel(ch)}
-                  />
-                  <span>{formatChannel(ch)}</span>
-                </label>
-              ))}
-            </div>
-          </div>
-
-          {/* Pre-run Footprint Estimation Box */}
-          {estimate && (
-            <div
-              style={{
-                background: '#f8fafc',
-                border: '1px solid #cbd5e1',
-                borderRadius: 8,
-                padding: 12,
-                marginBottom: 12,
-                fontSize: 13.5,
-              }}
-            >
-              <div style={{ fontWeight: 700, color: '#0f172a', marginBottom: 6 }}>
-                Ước tính trước khi tạo:
-              </div>
-              <div style={{ display: 'grid', gap: 5 }}>
-                <div>
-                  Số tổ hợp điều kiện:{' '}
-                  <strong>
-                    {estimate.modulations.length} điều chế × {estimate.effective_channel_types.length} kênh ×{' '}
-                    {estimate.effective_snr_list.length} mức SNR = {estimate.total_conditions}
-                  </strong>
-                </div>
-                <div>
-                  Tổng số khung: <strong>{estimate.total_samples.toLocaleString('vi-VN')} khung</strong>
-                </div>
-                <div>
-                  Train / Validation / Test:{' '}
-                  <strong>
-                    {estimate.split_counts.train} / {estimate.split_counts.val} / {estimate.split_counts.test}
-                  </strong>
-                </div>
-                <div style={{ color: '#1d4ed8' }}>
-                  Dung lượng ước tính (A/B/C):{' '}
-                  <strong>
-                    {estimate.min_abc_mb >= 1
-                      ? `${estimate.min_abc_mb.toFixed(2)} MB`
-                      : `${estimate.min_abc_kb.toFixed(1)} KB`}
-                  </strong>
-                </div>
-              </div>
-              {estimate.warnings && estimate.warnings.length > 0 && (
-                <div
-                  style={{
-                    marginTop: 8,
-                    padding: 8,
-                    background: '#fffbeb',
-                    border: '1px solid #fcd34d',
-                    borderRadius: 6,
-                    fontSize: 12.5,
-                    color: '#92400e',
-                  }}
-                >
-                  {estimate.warnings.map((w, i) => (
-                    <div key={i}>{w}</div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {estimateError && (
-            <div className="banner banner-error" style={{ marginBottom: 10 }}>
-              <span>{estimateError}</span>
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ width: '100%' }}
-            disabled={busy !== null || !estimate}
-            onClick={handleGenerateDataset}
-          >
-            {busy === 'generate' ? 'Đang tạo dữ liệu...' : 'Tạo dữ liệu'}
-          </button>
-        </div>
+        <DatasetGenerator activeConfig={activeConfig} onDatasetsChanged={onDatasetsChanged} onCreated={(run) => {
+          onRunCompleted(run);
+          if (run.dataset_id) setSelectedDatasetId(run.dataset_id);
+        }} />
 
         {/* External Dataset Validator Card */}
         <div className="card">
@@ -480,6 +333,7 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                 <thead>
                   <tr>
                     <th>Tên tập dữ liệu</th>
+                    <th>Cấu hình lưu</th>
                     <th>Số khung</th>
                     <th>Điều chế</th>
                     <th>Kênh truyền</th>
@@ -502,9 +356,17 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                           background: isSelected ? '#eff6ff' : undefined,
                           cursor: 'pointer',
                         }}
-                        onClick={() => setSelectedDatasetId(ds.dataset_id)}
+                        onClick={() => {
+                          resetFrameFilters(ds.dataset_id);
+                          setSelectedDatasetId(ds.dataset_id);
+                        }}
                       >
                         <td style={{ fontWeight: 700 }}>{ds.name}</td>
+                        <td className="mono" style={{ fontSize: 12.5 }}>
+                          FFT {ds.config?.nfft ?? 64} · CP {ds.config?.cp_length ?? 16} · L={ds.window_length}
+                          {ds.config?.allow_isi ? ' · ISI' : ''}
+                          {ds.seed !== null && ds.seed !== undefined ? ` · seed ${ds.seed}` : ''}
+                        </td>
                         <td className="mono">{ds.total_samples.toLocaleString('vi-VN')}</td>
                         <td>{mods.join(', ') || 'QPSK, 16QAM, 64QAM'}</td>
                         <td>{chans.join(', ') || '—'}</td>
@@ -527,6 +389,7 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                               type="button"
                               className="btn btn-sm"
                               onClick={() => {
+                                resetFrameFilters(ds.dataset_id);
                                 setSelectedDatasetId(ds.dataset_id);
                                 const minF = ds.summary?.frame_id_min ?? 0;
                                 setFrameIdInput(minF);
@@ -551,7 +414,21 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
         </div>
 
         {/* Single-Frame Viewer ("Xem một khung") */}
-        {selectedDataset && (
+        {selectedDataset && (() => {
+          const availableMods = Object.keys(selectedDataset.summary?.class_counts || {});
+          const availableChannels = Object.keys(selectedDataset.summary?.channel_counts || {});
+          const availableSnrs = selectedDataset.summary?.snr_values || [];
+          const hasActiveFilters = Boolean(
+            effectiveFilters.mod ||
+              effectiveFilters.channel ||
+              effectiveFilters.snr !== '' ||
+              effectiveFilters.split
+          );
+          const currentMatchIdx = matchingFrames.findIndex(
+            (item) => item.frame_id === (frameView?.frame_id ?? frameIdInput)
+          );
+
+          return (
           <div className="card">
             <div className="card-header">
               <div>
@@ -561,9 +438,9 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                   {selectedDataset.summary.frame_id_min} đến {selectedDataset.summary.frame_id_max})
                 </p>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <label className="form-label" style={{ marginBottom: 0 }}>
-                  Chỉ số khung:
+                  Gõ nhanh chỉ số:
                 </label>
                 <input
                   type="number"
@@ -585,6 +462,232 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Condition Filter Bar (Modulation x Channel x SNR x Split) */}
+            <div
+              style={{
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                borderRadius: 8,
+                padding: '10px 12px',
+                marginBottom: 14,
+              }}
+            >
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                  gap: 10,
+                  alignItems: 'end',
+                }}
+              >
+                <div>
+                  <label className="form-label" style={{ fontSize: 12.5 }}>
+                    Lọc theo điều chế
+                  </label>
+                  <select
+                    className="form-select"
+                    value={effectiveFilters.mod}
+                    onChange={(e) => updateFrameFilter({ mod: e.target.value })}
+                  >
+                    <option value="">Tất cả điều chế</option>
+                    {availableMods.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="form-label" style={{ fontSize: 12.5 }}>
+                    Lọc theo kênh truyền
+                  </label>
+                  <select
+                    className="form-select"
+                    value={effectiveFilters.channel}
+                    onChange={(e) => updateFrameFilter({ channel: e.target.value })}
+                  >
+                    <option value="">Tất cả kênh</option>
+                    {availableChannels.map((ch) => (
+                      <option key={ch} value={ch}>
+                        {formatChannel(ch)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="form-label" style={{ fontSize: 12.5 }}>
+                    Lọc theo mức SNR
+                  </label>
+                  <select
+                    className="form-select"
+                    value={effectiveFilters.snr}
+                    onChange={(e) => updateFrameFilter({ snr: e.target.value })}
+                  >
+                    <option value="">Tất cả mức SNR</option>
+                    {availableSnrs.map((s) => (
+                      <option key={s} value={String(s)}>
+                        {s} dB
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="form-label" style={{ fontSize: 12.5 }}>
+                    Lọc theo tập (Split)
+                  </label>
+                  <select
+                    className="form-select"
+                    value={effectiveFilters.split}
+                    onChange={(e) => updateFrameFilter({ split: e.target.value })}
+                  >
+                    <option value="">Tất cả (Train / Val / Test)</option>
+                    <option value="train">Train</option>
+                    <option value="val">Validation</option>
+                    <option value="test">Test</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Matching Frame Selector + Prev/Next */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  marginTop: 10,
+                  paddingTop: 10,
+                  borderTop: '1px solid #e2e8f0',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: '1 1 320px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 13, color: '#334155', fontWeight: 600 }}>
+                    Khung khớp tổ hợp ({totalMatchingFrames === null ? '—' : `${totalMatchingFrames} khung`}):
+                  </span>
+                  {totalMatchingFrames === null ? (
+                    <span style={{ fontSize: 13, color: '#dc2626', fontWeight: 500 }}>
+                      Chưa nạp API lọc khung — hãy bấm Ctrl+C và chạy lại cửa sổ Backend PowerShell!
+                    </span>
+                  ) : matchingFrames.length > 0 ? (
+                    <>
+                      <select
+                        className="form-select mono"
+                        style={{ maxWidth: 360, flex: '1 1 240px' }}
+                        value={
+                          matchingFrames.some((f) => f.frame_id === (frameView?.frame_id ?? frameIdInput))
+                            ? frameView?.frame_id ?? frameIdInput
+                            : matchingFrames[0].frame_id
+                        }
+                        onChange={(e) => {
+                          const nextFid = Number(e.target.value);
+                          setFrameIdInput(nextFid);
+                          handleInspectFrame(selectedDataset.dataset_id, nextFid);
+                        }}
+                      >
+                        {matchingFrames.map((f) => (
+                          <option key={f.frame_id} value={f.frame_id}>
+                            Khung #{f.frame_id} — {f.mod_type} • {formatChannel(f.channel_type)} @ {f.snr_nominal_db} dB ({SPLIT_LABELS[f.split_name] || f.split_name})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={currentMatchIdx <= 0}
+                        onClick={() => {
+                          if (currentMatchIdx > 0) {
+                            const prevFid = matchingFrames[currentMatchIdx - 1].frame_id;
+                            setFrameIdInput(prevFid);
+                            handleInspectFrame(selectedDataset.dataset_id, prevFid);
+                          }
+                        }}
+                      >
+                        ◀ Trước
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={currentMatchIdx < 0 || currentMatchIdx >= matchingFrames.length - 1}
+                        onClick={() => {
+                          if (currentMatchIdx >= 0 && currentMatchIdx < matchingFrames.length - 1) {
+                            const nextFid = matchingFrames[currentMatchIdx + 1].frame_id;
+                            setFrameIdInput(nextFid);
+                            handleInspectFrame(selectedDataset.dataset_id, nextFid);
+                          }
+                        }}
+                      >
+                        Sau ▶
+                      </button>
+                    </>
+                  ) : (
+                    <span style={{ fontSize: 13, color: '#b45309' }}>
+                      Không có khung nào thuộc tổ hợp này trong bộ dữ liệu.
+                    </span>
+                  )}
+                </div>
+
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => resetFrameFilters(selectedDataset.dataset_id)}
+                  >
+                    Xóa bộ lọc
+                  </button>
+                )}
+              </div>
+
+              {/* Display Overlay Controls */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 18,
+                  marginTop: 8,
+                  paddingTop: 8,
+                  borderTop: '1px dashed #cbd5e1',
+                  fontSize: 13,
+                  color: '#334155',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={showRefConstellation}
+                    onChange={(e) => setShowRefConstellation(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Hiện chòm sao chuẩn (+) trên Nhánh B & C</strong>{' '}
+                    <span style={{ color: '#64748b' }}>
+                      (chỉ hiển thị đối chiếu trực quan, không đưa vào huấn luyện CNN)
+                    </span>
+                  </span>
+                </label>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={sameAxisRange}
+                    onChange={(e) => setSameAxisRange(e.target.checked)}
+                  />
+                  <span>Cùng giới hạn trục [-1.8, 1.8]</span>
+                </label>
+              </div>
+            </div>
+
+            {!frameView && matchingFrames.length === 0 && totalMatchingFrames === 0 && (
+              <div className="banner" style={{ background: '#fffbeb', borderColor: '#fcd34d', color: '#92400e' }}>
+                <span>
+                  Tổ hợp đang chọn hiện có <strong>0 khung</strong> (ví dụ tập Test của bộ dữ liệu này đang rỗng). Hãy đổi điều kiện lọc hoặc bấm <strong>"Xóa bộ lọc"</strong>.
+                </span>
+              </div>
+            )}
 
             {frameView && (
               <div>
@@ -669,29 +772,35 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                       subtitle={`Miền tần số • Công suất = ${frameView.branches.B.power_after_norm.toFixed(4)}`}
                       height={310}
                       equalAspect={true}
-                      fixedRange={[-1.8, 1.8]}
+                      fixedRange={sameAxisRange ? [-1.8, 1.8] : undefined}
                       exportFilename={`dataset_frame_${frameView.frame_id}_branch_B_constellation`}
                       data={[
-                        ...(frameView.branches.B.reference_in_normalized_coords
-                          ? [
-                              {
-                                x: frameView.branches.B.reference_in_normalized_coords.i,
-                                y: frameView.branches.B.reference_in_normalized_coords.q,
-                                type: 'scatter',
-                                mode: 'markers',
-                                name: 'Tham chiếu sau chuẩn hóa',
-                                marker: { color: '#64748b', size: 7, symbol: 'cross-thin' },
-                              },
-                            ]
-                          : []),
                         {
                           x: frameView.branches.B.normalized?.i || [],
                           y: frameView.branches.B.normalized?.q || [],
                           type: 'scatter',
                           mode: 'markers',
                           name: 'Nhánh B',
-                          marker: { color: '#ea580c', size: 6 },
+                          marker: { color: '#ea580c', size: 6, opacity: 0.82 },
                         },
+                        ...(showRefConstellation &&
+                        frameView.branches.B.reference_in_normalized_coords
+                          ? [
+                              {
+                                x: frameView.branches.B.reference_in_normalized_coords.i,
+                                y: frameView.branches.B.reference_in_normalized_coords.q,
+                                type: 'scatter',
+                                mode: 'markers',
+                                name: 'Chòm sao chuẩn (+)',
+                                marker: {
+                                  color: '#0f172a',
+                                  size: 9,
+                                  symbol: 'cross-thin',
+                                  line: { width: 2, color: '#0f172a' },
+                                },
+                              },
+                            ]
+                          : []),
                       ]}
                       layout={{
                         xaxis: { title: 'I (Sau chuẩn hóa)' },
@@ -707,29 +816,35 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
                       subtitle={`Miền tần số • Công suất = ${frameView.branches.C.power_after_norm.toFixed(4)}`}
                       height={310}
                       equalAspect={true}
-                      fixedRange={[-1.8, 1.8]}
+                      fixedRange={sameAxisRange ? [-1.8, 1.8] : undefined}
                       exportFilename={`dataset_frame_${frameView.frame_id}_branch_C_constellation`}
                       data={[
-                        ...(frameView.branches.C.reference_in_normalized_coords
-                          ? [
-                              {
-                                x: frameView.branches.C.reference_in_normalized_coords.i,
-                                y: frameView.branches.C.reference_in_normalized_coords.q,
-                                type: 'scatter',
-                                mode: 'markers',
-                                name: 'Tham chiếu sau chuẩn hóa',
-                                marker: { color: '#64748b', size: 7, symbol: 'cross-thin' },
-                              },
-                            ]
-                          : []),
                         {
                           x: frameView.branches.C.normalized?.i || [],
                           y: frameView.branches.C.normalized?.q || [],
                           type: 'scatter',
                           mode: 'markers',
                           name: 'Nhánh C',
-                          marker: { color: '#7c3aed', size: 6 },
+                          marker: { color: '#7c3aed', size: 6, opacity: 0.82 },
                         },
+                        ...(showRefConstellation &&
+                        frameView.branches.C.reference_in_normalized_coords
+                          ? [
+                              {
+                                x: frameView.branches.C.reference_in_normalized_coords.i,
+                                y: frameView.branches.C.reference_in_normalized_coords.q,
+                                type: 'scatter',
+                                mode: 'markers',
+                                name: 'Chòm sao chuẩn (+)',
+                                marker: {
+                                  color: '#0f172a',
+                                  size: 9,
+                                  symbol: 'cross-thin',
+                                  line: { width: 2, color: '#0f172a' },
+                                },
+                              },
+                            ]
+                          : []),
                       ]}
                       layout={{
                         xaxis: { title: 'I (Sau chuẩn hóa)' },
@@ -780,7 +895,8 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {/* Selected Dataset Quality Report & Distributions */}
         {selectedDataset && (

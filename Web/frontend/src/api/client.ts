@@ -9,9 +9,10 @@ import type {
   CNNReceiverCompareRequest,
   CNNReceiverCompareResponse,
   CNNRunDetail,
-  CNNRunSummary,
+  CNNRunList,
   ConfigValidationResponse,
   DatasetEstimate,
+  DatasetFrameListResponse,
   DatasetFrameView,
   DatasetRecord,
   JobRecord,
@@ -205,6 +206,29 @@ export const apiClient = {
     return data;
   },
 
+  async listDatasetFrames(
+    datasetId: string,
+    params: {
+      mod_type?: string;
+      channel_type?: string;
+      snr_db?: number;
+      split?: string;
+      limit?: number;
+    } = {}
+  ): Promise<DatasetFrameListResponse> {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') {
+        qs.set(k, String(v));
+      }
+    });
+    const queryStr = qs.toString() ? `?${qs.toString()}` : '';
+    const { data } = await requestJson<DatasetFrameListResponse>(
+      `/datasets/${encodeURIComponent(datasetId)}/frames${queryStr}`
+    );
+    return data;
+  },
+
   async getDatasetFrame(datasetId: string, frameId: number): Promise<DatasetFrameView> {
     const { data } = await requestJson<DatasetFrameView>(
       `/datasets/${encodeURIComponent(datasetId)}/frames/${frameId}`
@@ -264,8 +288,8 @@ export const apiClient = {
     return data;
   },
 
-  async listCnnRuns(): Promise<{ items: CNNRunSummary[]; total: number }> {
-    const { data } = await requestJson<{ items: CNNRunSummary[]; total: number }>('/cnn/runs');
+  async listCnnRuns(): Promise<CNNRunList> {
+    const { data } = await requestJson<CNNRunList>('/cnn/runs');
     return data;
   },
 
@@ -275,10 +299,13 @@ export const apiClient = {
   },
 
   async compareReceiver(req: CNNReceiverCompareRequest): Promise<CNNReceiverCompareResponse> {
-    const { data } = await requestJson<CNNReceiverCompareResponse>('/cnn/receiver-compare', {
+    const { status, data } = await requestJson<CNNReceiverCompareResponse>('/cnn/receiver-compare', {
       method: 'POST',
       body: JSON.stringify(req),
     });
+    if (status === 422) {
+      throw new Error((data as unknown as { detail?: string }).detail || 'Không thể nhận dạng khung.');
+    }
     return data;
   },
 

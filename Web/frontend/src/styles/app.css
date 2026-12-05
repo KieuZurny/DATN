@@ -511,6 +511,19 @@ pre,
 }
 
 /* Sub-tabs inside pages */
+.experiment-controls {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.experiment-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 0 12px;
+}
+
 .sub-tabs {
   display: flex;
   gap: 6px;

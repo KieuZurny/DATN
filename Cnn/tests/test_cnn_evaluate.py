@@ -91,6 +91,14 @@ def test_evaluate_metrics_known_inputs():
     assert result["per_snr"][10.0]["accuracy"] == 0.5
     assert result["per_snr"][20.0]["accuracy"] == 1.0
     assert np.isclose(result["majority_baseline"], 1 / 3)
+    # Per-class metrics check: targets=[0,0,1,1,2,2], preds=[0,0,1,2,2,2]
+    assert result["per_class"]["QPSK"] == {"precision": 1.0, "recall": 1.0, "f1": 1.0, "support": 2}
+    assert np.isclose(result["per_class"]["16QAM"]["precision"], 1.0)
+    assert np.isclose(result["per_class"]["16QAM"]["recall"], 0.5)
+    assert np.isclose(result["per_class"]["16QAM"]["f1"], 2 / 3)
+    assert np.isclose(result["per_class"]["64QAM"]["precision"], 2 / 3)
+    assert np.isclose(result["per_class"]["64QAM"]["recall"], 1.0)
+    assert np.isclose(result["per_class"]["64QAM"]["f1"], 0.8)
 
 
 def test_fixed_class_macro_f1_and_missing_confusion_rows():
@@ -261,3 +269,26 @@ def test_comparison_rejects_unfair_runs(tmp_path, monkeypatch, scenario, bundle_
     monkeypatch.setattr(evaluation, "evaluate_single_checkpoint", fake_evaluate)
     with pytest.raises(ValueError, match="same training seeds|model architecture"):
         evaluate_run_directory(tmp_path, bundle_path)
+
+
+def test_real_run_directory_exports_per_class_and_latency(tmp_path, bundle_path, no_plot_io, monkeypatch):
+    monkeypatch.setattr(evaluation, "plot_accuracy_vs_snr_comparison", lambda **kwargs: None)
+    for branch in ("A", "B", "C"):
+        payload = checkpoint_payload(bundle_path)
+        payload["branch"] = branch
+        ckpt_path = tmp_path / "run" / f"branch_{branch}" / "seed_2026" / "best.pt"
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(payload, ckpt_path)
+
+    res = evaluate_run_directory(
+        tmp_path / "run", bundle_path, split="test", device="cpu",
+        measure_latency=True, latency_warmup=2, latency_runs=5,
+    )
+    assert res["status"] == "success"
+    assert set(res["latency"].keys()) == {"A", "B", "C"}
+    assert (tmp_path / "run" / "latency_benchmark_test.json").is_file()
+    assert (tmp_path / "run" / "latency_comparison_test.csv").is_file()
+    assert (tmp_path / "run" / "summary_per_class_test.csv").is_file()
+    assert (tmp_path / "run" / "branch_C" / "seed_2026" / "per_class_metrics_test.csv").is_file()
+    assert res["latency"]["C"]["branch_pipeline"]["mean_ms"] > 0.0
+    assert res["latency"]["C"]["cnn_forward"]["mean_ms"] > 0.0

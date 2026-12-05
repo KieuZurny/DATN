@@ -127,6 +127,13 @@ class PyTorchTrainerAdapter(TrainerAdapter):
             raise ValueError(f"Bộ dữ liệu {npz_p.name} không có mẫu kiểm định (Validation split rỗng)!")
 
         class_names = list(meta["modulations"])
+        K = len(class_names)
+        present_train = set(int(lbl) for lbl in np.unique(data_dict["labels"][splits == 0]))
+        missing_train = [class_names[i] for i in range(K) if i not in present_train]
+        if missing_train:
+            raise ValueError(f"Tập Train thiếu các lớp điều chế: {missing_train}")
+        meta_info["norm_epsilon"] = float(meta.get("config", {}).get("norm_epsilon", 1e-12))
+
         with open(out_dir / "dataset_manifest.json", "w", encoding="utf-8") as handle:
             json.dump({
                 "dataset_id": dataset_manifest.dataset_id,
@@ -140,7 +147,6 @@ class PyTorchTrainerAdapter(TrainerAdapter):
                     for index, name in enumerate(["train", "val", "test"])
                 },
             }, handle, indent=2)
-        K = len(class_names)
         dev = resolve_device(cnn_cfg.device)
 
         branch_results: List[Dict[str, Any]] = []

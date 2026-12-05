@@ -401,14 +401,57 @@ def compare_runs_service(run_ids: List[str]) -> Dict[str, Any]:
                 "total_samples": m.get("total_samples"),
             })
         elif r["run_type"] in {"cnn_train", "cnn_evaluate"}:
+            branch_acc: Dict[str, Any] = {"A": None, "B": None, "C": None}
+            branch_f1: Dict[str, Any] = {"A": None, "B": None, "C": None}
+            for b_key in ("A", "B", "C"):
+                acc_val = m.get(f"test_accuracy_{b_key}", m.get(f"acc_{b_key}"))
+                f1_val = m.get(f"macro_f1_{b_key}", m.get(f"f1_{b_key}"))
+                if acc_val is None:
+                    scen_accs = [
+                        float(m[f"{b_key}_{sc}_accuracy"])
+                        for sc in ("TH1", "TH2", "TH5")
+                        if isinstance(m.get(f"{b_key}_{sc}_accuracy"), (int, float))
+                    ]
+                    if scen_accs:
+                        acc_val = sum(scen_accs) / len(scen_accs)
+                if f1_val is None:
+                    scen_f1s = [
+                        float(m[f"{b_key}_{sc}_macro_f1"])
+                        for sc in ("TH1", "TH2", "TH5")
+                        if isinstance(m.get(f"{b_key}_{sc}_macro_f1"), (int, float))
+                    ]
+                    if scen_f1s:
+                        f1_val = sum(scen_f1s) / len(scen_f1s)
+                if acc_val is not None:
+                    branch_acc[b_key] = float(acc_val)
+                if f1_val is not None:
+                    branch_f1[b_key] = float(f1_val)
+            # Support legacy cnn_evaluate records storing nested {A_seed2026: {...}} dicts
+            for entry in m.values():
+                if isinstance(entry, dict) and entry.get("branch") in {"A", "B", "C"}:
+                    b_key = entry["branch"]
+                    if branch_acc[b_key] is None and entry.get("overall_accuracy") is not None:
+                        branch_acc[b_key] = float(entry["overall_accuracy"])
+                    if branch_f1[b_key] is None and entry.get("macro_f1") is not None:
+                        branch_f1[b_key] = float(entry["macro_f1"])
+            valid_accs = [v for v in branch_acc.values() if isinstance(v, (int, float))]
+            valid_f1s = [v for v in branch_f1.values() if isinstance(v, (int, float))]
+            best_acc = m.get("accuracy") if m.get("accuracy") is not None else (max(valid_accs) if valid_accs else None)
+            best_f1 = m.get("macro_f1") if m.get("macro_f1") is not None else (max(valid_f1s) if valid_f1s else None)
             cnn_metrics_table.append({
                 "run_id": r["run_id"],
                 "title": r["title"],
                 "run_type": r["run_type"],
                 "branch": r.get("branch"),
                 "dataset_id": r.get("dataset_id"),
-                "accuracy": m.get("accuracy"),
-                "macro_f1": m.get("macro_f1"),
+                "acc_A": branch_acc["A"],
+                "acc_B": branch_acc["B"],
+                "acc_C": branch_acc["C"],
+                "f1_A": branch_f1["A"],
+                "f1_B": branch_f1["B"],
+                "f1_C": branch_f1["C"],
+                "accuracy": best_acc,
+                "macro_f1": best_f1,
             })
 
     return sanitize_json_value({

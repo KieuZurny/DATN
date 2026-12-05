@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from sklearn.metrics import confusion_matrix, f1_score
+from sklearn.metrics import confusion_matrix, f1_score, precision_recall_fscore_support
 import torch
 import torch.nn.functional as F
 from torch.torch_version import TorchVersion
@@ -19,12 +19,13 @@ from Cnn.data import (
     CNNBundle, OFDMDataset, compute_file_sha256, create_dataloader,
     get_single_split_dataset, load_cnn_bundle, validate_class_names,
 )
-from Cnn.model import CNN1D
+from Cnn.model import CNN1D, benchmark_branch_pipeline_latency
 from Cnn.plots import (
     plot_accuracy_vs_snr_comparison, plot_confusion_matrix,
     plot_loss_accuracy_curves,
 )
 from Cnn.train import resolve_device
+from ofdm.config import OFDMConfig
 from ofdm.project_paths import resolve_project_path
 
 
@@ -71,6 +72,25 @@ def _normalized_confusion(cm: np.ndarray) -> np.ndarray:
     )
 
 
+def _per_class_metrics(
+    y_true: np.ndarray, y_pred: np.ndarray, class_names: List[str],
+) -> Dict[str, Dict[str, Any]]:
+    """Compute per-class precision, recall, F1, and support with zero_division=0."""
+    K = len(class_names)
+    prec, rec, f1, sup = precision_recall_fscore_support(
+        y_true, y_pred, labels=list(range(K)), zero_division=0,
+    )
+    return {
+        class_names[k]: {
+            "precision": float(prec[k]),
+            "recall": float(rec[k]),
+            "f1": float(f1[k]),
+            "support": int(sup[k]),
+        }
+        for k in range(K)
+    }
+
+
 def evaluate_dataset(
     model: CNN1D,
     dataset: OFDMDataset,
@@ -92,6 +112,7 @@ def evaluate_dataset(
             "majority_baseline": None, "majority_class_index": majority_class_index,
             "random_baseline": 1.0 / K,
             "per_snr": {}, "per_channel": {}, "per_snr_channel": {},
+            "per_class": {}, "per_class_by_channel": {},
             "predictions": [], "frame_ids": [], "targets": [],
             "confusion_matrix_raw": np.zeros((K, K), dtype=int),
             "confusion_matrix_norm": np.full((K, K), np.nan),
@@ -142,9 +163,13 @@ def evaluate_dataset(
         for ch in unique_channels
     }
     channel_confusions = {}
+    per_class_by_channel = {}
     for ch in unique_channels:
-        cm = confusion_matrix(y_true[channels == ch], y_pred[channels == ch], labels=list(range(K)))
-        channel_confusions[ch] = {"raw": cm, "normalized": _normalized_confusion(cm), "count": int((channels == ch).sum())}
+        ch_mask = channels == ch
+        cm = confusion_matrix(y_true[ch_mask], y_pred[ch_mask], labels=list(range(K)))
+        channel_confusions[ch] = {"raw": cm, "normalized": _normalized_confusion(cm), "count": int(ch_mask.sum())}
+        per_class_by_channel[ch] = _per_class_metrics(y_true[ch_mask], y_pred[ch_mask], class_names)
+    per_class = _per_class_metrics(y_true, y_pred, class_names)
 
     predictions = []
     for index in range(N):
@@ -166,6 +191,7 @@ def evaluate_dataset(
         "majority_class_index": majority_class_index,
         "random_baseline": 1.0 / K,
         "per_snr": per_snr, "per_channel": per_channel, "per_snr_channel": per_snr_channel,
+        "per_class": per_class, "per_class_by_channel": per_class_by_channel,
         "confusion_matrix_raw": cm_raw, "confusion_matrix_norm": _normalized_confusion(cm_raw),
         "confusion_matrices_by_channel": channel_confusions,
         "predictions": predictions, "frame_ids": all_fids, "targets": y_true.tolist(),
@@ -175,6 +201,7 @@ def evaluate_dataset(
 def _verify_dataset_identity(
     ckpt: Dict[str, Any], checkpoint_path: Path, data_path: str | Path,
     metadata: Dict[str, Any], length: int,
+    *, scenario: str | None = None,
 ) -> Dict[str, str]:
     """Require training provenance for experiment reevaluation; support recorded legacy hashes."""
     npz_path = resolve_project_path(data_path)
@@ -193,14 +220,23 @@ def _verify_dataset_identity(
         raise ValueError("Dataset provenance missing: checkpoint needs dataset_fingerprint or legacy run_metadata.json hashes")
     actual = {}
     for key, path in (("npz_sha256", npz_path), ("json_sha256", json_path)):
-        expected = fingerprint.get(key)
-        if not isinstance(expected, str) or re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None:
-            raise ValueError(f"Dataset provenance missing or invalid: {key}")
         actual[key] = compute_file_sha256(path)
-        if actual[key].lower() != expected.lower():
-            raise ValueError(f"Dataset fingerprint mismatch for {path.name}: {key}")
-    if ckpt.get("L") != length:
-        raise ValueError(f"Window length mismatch: checkpoint L={ckpt.get('L')} vs dataset L={length}")
+    scenario_datasets = ckpt.get("scenario_datasets")
+    if scenario is not None:
+        if not isinstance(scenario_datasets, dict) or scenario not in scenario_datasets:
+            raise ValueError(f"Dataset provenance missing for {scenario}")
+        candidates = [scenario_datasets[scenario]]
+    elif isinstance(scenario_datasets, dict):
+        candidates = scenario_datasets.values()
+    else:
+        candidates = [{**fingerprint, "window_length": ckpt.get("L")}]
+    matches = [source for source in candidates if all(
+        str(source.get(key, "")).lower() == digest.lower() for key, digest in actual.items()
+    )]
+    if not matches:
+        raise ValueError(f"Dataset fingerprint mismatch for {npz_path.name}: dataset is not recorded in the checkpoint")
+    if matches[0].get("window_length") != length:
+        raise ValueError(f"Window length mismatch: checkpoint L={matches[0].get('window_length')} vs dataset L={length}")
     norm_info = ckpt.get("norm_info")
     if not isinstance(norm_info, dict) or norm_info.get("type") != "window_rms_unit_energy":
         raise ValueError("Normalization contract missing or unsupported in checkpoint")
@@ -241,6 +277,8 @@ def evaluate_single_checkpoint(
     split: str = "test", device: str = "auto",
     *,
     bundle: Optional[CNNBundle] = None,
+    report_dir: str | Path | None = None,
+    scenario: str | None = None,
 ) -> Dict[str, Any]:
     """Reevaluate against recorded provenance, optionally reusing a loaded bundle.
 
@@ -251,7 +289,7 @@ def evaluate_single_checkpoint(
         raise ValueError("split must be train, val, or test")
     split = split.strip().lower()
     ckpt_p = resolve_project_path(checkpoint_path)
-    run_dir = ckpt_p.parent
+    run_dir = resolve_project_path(report_dir) if report_dir is not None else ckpt_p.parent
     dev = resolve_device(device)
     model, ckpt = load_model_checkpoint(ckpt_p, dev)
     branch, seed = ckpt.get("branch"), ckpt.get("training_seed", 0)
@@ -265,7 +303,7 @@ def evaluate_single_checkpoint(
     )
     if ckpt.get("class_mapping") != dataset_classes:
         raise ValueError(f"Class mapping mismatch! Checkpoint classes={ckpt.get('class_mapping')} vs Dataset classes={dataset_classes}")
-    fingerprint = _verify_dataset_identity(ckpt, ckpt_p, data_path, metadata, ds.L)
+    fingerprint = _verify_dataset_identity(ckpt, ckpt_p, data_path, metadata, ds.L, scenario=scenario)
     if len(ds) == 0:
         message = f"Dataset {data_path} split '{split}' has 0 samples! Cannot evaluate."
         print(f"[WARNING] {message}")
@@ -276,6 +314,7 @@ def evaluate_single_checkpoint(
     majority_class = int(np.argmax(np.bincount(training_labels, minlength=len(dataset_classes))))
     result = evaluate_dataset(model, ds, dev, dataset_classes, majority_class_index=majority_class)
     is_smoke = len(ds) < 100
+    run_dir.mkdir(parents=True, exist_ok=True)
 
     with open(run_dir / f"predictions_{split}.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["branch", "seed"] + list(result["predictions"][0]))
@@ -293,7 +332,7 @@ def evaluate_single_checkpoint(
             dataset_classes, f"Branch {branch} - {channel} - {split.upper()}",
             is_smoke, matrices["count"],
         )
-    history_path = run_dir / "history.json"
+    history_path = ckpt_p.parent / "history.json"
     if history_path.is_file():
         with open(history_path, encoding="utf-8") as handle:
             history = json.load(handle)
@@ -302,7 +341,7 @@ def evaluate_single_checkpoint(
         key: result[key] for key in (
             "total_samples", "num_classes", "class_names", "overall_accuracy", "macro_f1",
             "macro_f1_policy", "majority_baseline", "majority_class_index", "random_baseline",
-            "per_snr", "per_channel", "per_snr_channel",
+            "per_snr", "per_channel", "per_snr_channel", "per_class", "per_class_by_channel",
         )
     }
     metrics.update({
@@ -313,6 +352,17 @@ def evaluate_single_checkpoint(
     })
     with open(run_dir / f"metrics_{split}.json", "w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=2, allow_nan=False)
+    with open(run_dir / f"per_class_metrics_{split}.csv", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["branch", "seed", "split", "scope", "class_name", "precision", "recall", "f1", "support"],
+        )
+        writer.writeheader()
+        for cname, cvals in result["per_class"].items():
+            writer.writerow({"branch": branch, "seed": seed, "split": split, "scope": "overall", "class_name": cname, **cvals})
+        for ch_name, ch_map in result["per_class_by_channel"].items():
+            for cname, cvals in ch_map.items():
+                writer.writerow({"branch": branch, "seed": seed, "split": split, "scope": ch_name, "class_name": cname, **cvals})
     with open(run_dir / f"metrics_by_group_{split}.csv", "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["branch", "seed", "snr", "channel_type", "count", "accuracy"])
         writer.writeheader()
@@ -324,6 +374,7 @@ def evaluate_single_checkpoint(
         **metrics, "frame_ids": result["frame_ids"], "targets": result["targets"],
         "model_config": ckpt["model_config"],
         "run_dir": str(run_dir),
+        **({"checkpoint_path": str(ckpt_p)} if report_dir is not None else {}),
     }
 
 
@@ -339,8 +390,12 @@ def _mean_std(values: List[float]) -> Dict[str, Any]:
 def evaluate_run_directory(
     run_dir: str | Path, data_path: str | Path,
     split: str = "test", device: str = "auto",
+    *,
+    measure_latency: bool = True,
+    latency_warmup: int = 10,
+    latency_runs: int = 50,
 ) -> Dict[str, Any]:
-    """Evaluate all runs; compare aligned frames and aggregate actual seed means/std."""
+    """Evaluate all runs; compare aligned frames, aggregate seed means/std, and benchmark latency."""
     directory = resolve_project_path(run_dir)
     if not directory.is_dir():
         raise FileNotFoundError(f"Run directory not found: {directory}")
@@ -348,12 +403,14 @@ def evaluate_run_directory(
     if not checkpoints:
         raise FileNotFoundError(f"No 'best.pt' checkpoints found inside {directory}")
     bundle = load_cnn_bundle(data_path)
+    multi_scenario = (directory / "scenario_manifest.json").is_file()
+    if multi_scenario:
+        directory = directory / "evaluations" / compute_file_sha256(data_path)
     results: Dict[str, Dict[str, Any]] = {}
     signature = None
     for checkpoint in checkpoints:
-        result = evaluate_single_checkpoint(
-            checkpoint, data_path, split=split, device=device, bundle=bundle,
-        )
+        evaluation_options = {"report_dir": directory / checkpoint.parent.parent.name / checkpoint.parent.name} if multi_scenario else {}
+        result = evaluate_single_checkpoint(checkpoint, data_path, split=split, device=device, bundle=bundle, **evaluation_options)
         if result["status"] == "empty_split":
             continue
         key = f"{result['branch']}_seed{result['seed']}"
@@ -398,11 +455,20 @@ def evaluate_run_directory(
                     if result["per_snr_channel"].get(channel, {}).get(snr, {}).get("accuracy") is not None
                 ]
                 per_snr_channel[channel][snr] = _mean_std(values)
+        per_class_agg = {}
+        if all("per_class" in result for result in branch_results):
+            for cname in branch_results[0]["class_names"]:
+                per_class_agg[cname] = {
+                    metric_key: _mean_std([result["per_class"][cname][metric_key] for result in branch_results])
+                    for metric_key in ("precision", "recall", "f1")
+                }
+                per_class_agg[cname]["support"] = int(branch_results[0]["per_class"][cname]["support"])
         aggregated[branch] = {
             "seeds": [result["seed"] for result in branch_results], "std_ddof": 0,
             "overall_accuracy": _mean_std([result["overall_accuracy"] for result in branch_results]),
             "macro_f1": _mean_std([result["macro_f1"] for result in branch_results]),
             "per_snr": per_snr, "per_channel": per_channel, "per_snr_channel": per_snr_channel,
+            **({"per_class": per_class_agg} if per_class_agg else {}),
         }
 
     first = next(iter(results.values()))
@@ -439,4 +505,79 @@ def evaluate_run_directory(
         for branch, summary in aggregated.items():
             for metric in ("overall_accuracy", "macro_f1"):
                 writer.writerow({"branch": branch, "metric": metric, **summary[metric], "std_ddof": 0})
-    return {"status": "success", "results": results, "aggregated": aggregated}
+    if any("per_class" in summary for summary in aggregated.values()):
+        with open(directory / f"summary_per_class_{split}.csv", "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=["branch", "class_name", "metric", "mean", "std", "seed_count", "support"],
+            )
+            writer.writeheader()
+            for branch, summary in aggregated.items():
+                for cname, cdict in summary.get("per_class", {}).items():
+                    for metric_key in ("precision", "recall", "f1"):
+                        writer.writerow({
+                            "branch": branch,
+                            "class_name": cname,
+                            "metric": metric_key,
+                            **cdict[metric_key],
+                            "support": cdict["support"],
+                        })
+
+    latency_results: Dict[str, Any] = {}
+    if measure_latency and latency_runs > 0 and all("run_dir" in r for r in results.values()):
+        dev = resolve_device(device)
+        _, metadata, _ = bundle
+        raw_ofdm_cfg = metadata.get("config")
+        ofdm_cfg: Optional[OFDMConfig] = None
+        if isinstance(raw_ofdm_cfg, dict):
+            try:
+                ofdm_cfg = OFDMConfig.from_dict(raw_ofdm_cfg, strict=False)
+            except Exception:
+                ofdm_cfg = None
+        window_len = int(bundle[0]["A"].shape[2])
+        if ofdm_cfg is None or ofdm_cfg.payload_window_length == window_len:
+            for branch in branches:
+                rep_result = next(r for r in results.values() if r["branch"] == branch)
+                ckpt_file = Path(rep_result.get("checkpoint_path") or Path(rep_result["run_dir"]) / "best.pt")
+                if ckpt_file.is_file():
+                    model_inst, _ = load_model_checkpoint(ckpt_file, dev)
+                    latency_results[branch] = benchmark_branch_pipeline_latency(
+                        model=model_inst,
+                        branch=branch,
+                        ofdm_config=ofdm_cfg,
+                        device=dev,
+                        num_warmup=latency_warmup,
+                        num_runs=latency_runs,
+                    )
+        if latency_results:
+            with open(directory / f"latency_benchmark_{split}.json", "w", encoding="utf-8") as handle:
+                json.dump(latency_results, handle, indent=2, allow_nan=False)
+            with open(directory / f"latency_comparison_{split}.csv", "w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle,
+                    fieldnames=[
+                        "branch", "device", "num_params", "window_length",
+                        "cnn_mean_ms", "cnn_p50_ms", "cnn_p95_ms",
+                        "pipeline_mean_ms", "pipeline_p50_ms", "pipeline_p95_ms",
+                        "dsp_overhead_mean_ms", "num_runs", "steps_included",
+                    ],
+                )
+                writer.writeheader()
+                for branch, linfo in latency_results.items():
+                    writer.writerow({
+                        "branch": branch,
+                        "device": linfo["device"],
+                        "num_params": linfo["num_params"],
+                        "window_length": linfo["window_length"],
+                        "cnn_mean_ms": linfo["cnn_forward"]["mean_ms"],
+                        "cnn_p50_ms": linfo["cnn_forward"]["p50_ms"],
+                        "cnn_p95_ms": linfo["cnn_forward"]["p95_ms"],
+                        "pipeline_mean_ms": linfo["branch_pipeline"]["mean_ms"],
+                        "pipeline_p50_ms": linfo["branch_pipeline"]["p50_ms"],
+                        "pipeline_p95_ms": linfo["branch_pipeline"]["p95_ms"],
+                        "dsp_overhead_mean_ms": linfo["dsp_overhead_mean_ms"],
+                        "num_runs": linfo["num_runs"],
+                        "steps_included": linfo["steps_included"],
+                    })
+
+    return {"status": "success", "results": results, "aggregated": aggregated, "latency": latency_results}

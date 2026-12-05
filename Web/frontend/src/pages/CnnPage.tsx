@@ -19,6 +19,7 @@ import { apiClient } from '../api/client';
 import { CollapsibleSection } from '../components/CollapsibleSection';
 import { PlotView } from '../components/PlotView';
 import { CnnFlowView } from '../components/CnnFlowView';
+import { CnnScenarioExperiment, type CnnArea } from '../components/CnnScenarioExperiment';
 import type {
   CNNReadinessStatus,
   CNNReceiverCompareRequest,
@@ -27,16 +28,25 @@ import type {
   CNNRunSummary,
   DatasetRecord,
   JobRecord,
+  OFDMConfigData,
+  RunRecord,
 } from '../types/api';
 
 interface CnnPageProps {
   datasets: DatasetRecord[];
   initialReadiness: CNNReadinessStatus | null;
+  activeConfig: OFDMConfigData;
+  onDatasetsChanged: () => Promise<void>;
+  onRunCompleted: (run: RunRecord) => void;
 }
 
-export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) => {
+export const CnnPage: React.FC<CnnPageProps> = ({
+  datasets, initialReadiness, activeConfig, onDatasetsChanged, onRunCompleted,
+}) => {
   // Navigation tabs for the 3 main areas
-  const [activeArea, setActiveArea] = useState<'dataset' | 'train' | 'compare' | 'flow'>('train');
+  const [activeArea, setActiveArea] = useState<CnnArea>('dataset');
+  const [workflow, setWorkflow] = useState<'scenarios' | 'single'>('scenarios');
+  const singleDataset = workflow === 'single';
 
   // General & Dataset State
   const [readiness, setReadiness] = useState<CNNReadinessStatus | null>(initialReadiness);
@@ -78,6 +88,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
   const [selectedBranchView, setSelectedBranchView] = useState<'A' | 'B' | 'C'>('C');
   const [snrFilterChannel, setSnrFilterChannel] = useState<'overall' | 'awgn' | 'rayleigh'>('overall');
   const [cmMode, setCmMode] = useState<'counts' | 'norm'>('norm');
+  const [cmChannelFilter, setCmChannelFilter] = useState<'overall' | 'awgn' | 'rayleigh'>('overall');
 
   // Area 3 (Receiver Compare) State
   const [compareSourceMode, setCompareSourceMode] = useState<'simulate' | 'dataset'>('simulate');
@@ -85,7 +96,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
   const [compareModType, setCompareModType] = useState<string>('16QAM');
   const [compareChannelType, setCompareChannelType] = useState<string>('rayleigh');
   const [compareSnrDb, setCompareSnrDb] = useState<number>(15);
-  const [compareSeed] = useState<number>(2026);
+  const [compareSeed, setCompareSeed] = useState<number>(2026);
   const [compareBranch, setCompareBranch] = useState<string>('C');
   const [compareAssumedMod, setCompareAssumedMod] = useState<string>('16QAM');
   const [compareLoading, setCompareLoading] = useState<boolean>(false);
@@ -111,8 +122,8 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
   // Initialize selected dataset
   useEffect(() => {
-    if (!selectedDatasetId && datasets.length > 0) {
-      setSelectedDatasetId(datasets[0].dataset_id);
+    if (selectedDatasetId && !datasets.some((dataset) => dataset.dataset_id === selectedDatasetId)) {
+      setSelectedDatasetId('');
     }
   }, [datasets, selectedDatasetId]);
 
@@ -248,6 +259,9 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
             if (currentJob.status === 'succeeded') {
               await refreshCnnRuns();
+              if (currentRun) {
+                onRunCompleted(currentRun);
+              }
               if (currentRun?.run_id) {
                 selectRun(currentRun.run_id);
               }
@@ -267,11 +281,14 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
   // Start Evaluation Job on Test Split
   const handleStartEvaluation = async () => {
+    if (!selectedRunId) return;
+    const targetRunId = selectedRunId;
     setJobError(null);
     try {
       const payload = {
-        run_id: selectedRunId || null,
-        dataset_id: selectedDatasetId || null,
+        target_run_id: targetRunId,
+        run_id: targetRunId,
+        dataset_id: runDetail?.dataset_id || null,
         split: 'test',
         branch: branch === 'ALL' ? 'ALL' : branch,
         device,
@@ -296,9 +313,11 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
             if (currentJob.status === 'succeeded') {
               await refreshCnnRuns();
-              if (currentRun?.run_id) {
-                selectRun(currentRun.run_id);
+              if (currentRun) {
+                onRunCompleted(currentRun);
               }
+              const updatedDetail = await apiClient.getCnnRun(targetRunId, selectedRunSeed);
+              setRunDetail(updatedDetail);
             } else if (currentJob.status === 'failed') {
               setJobError(currentJob.error_text || 'Tiến trình đánh giá thất bại.');
             }
@@ -331,7 +350,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
     try {
       const req: CNNReceiverCompareRequest = {
         source_mode: compareSourceMode,
-        dataset_id: compareSourceMode === 'dataset' ? selectedDatasetId : undefined,
+        dataset_id: compareSourceMode === 'dataset' ? selectedDatasetId : (runDetail?.dataset_id || undefined),
         frame_id: compareSourceMode === 'dataset' ? Number(compareFrameId) : undefined,
         mod_type: compareSourceMode === 'simulate' ? compareModType : undefined,
         channel_type: compareSourceMode === 'simulate' ? compareChannelType : undefined,
@@ -443,19 +462,19 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
       C: 'Nhánh C (Tần số sau ZF)',
     };
 
-    let snrValues: number[] = [];
+    const allSnrSet = new Set<number>();
 
     ['A', 'B', 'C'].forEach((br) => {
       const brData = curveSource?.[br];
       if (brData && Object.keys(brData).length > 0) {
-        const sortedSnrs = Object.keys(brData)
-          .map(Number)
-          .sort((a, b) => a - b);
-        snrValues = sortedSnrs;
-        const accuracies = sortedSnrs.map((s) => {
-          const val = brData[String(s)];
-          return val !== null && val !== undefined ? Number(val) * 100 : null;
-        });
+        const sortedEntries = Object.entries(brData).sort(
+          ([left], [right]) => Number(left) - Number(right)
+        );
+        const sortedSnrs = sortedEntries.map(([snrKey]) => Number(snrKey));
+        sortedSnrs.forEach((val) => allSnrSet.add(val));
+        const accuracies = sortedEntries.map(([, val]) =>
+          val !== null && val !== undefined ? Number(val) * 100 : null
+        );
 
         traces.push({
           x: sortedSnrs,
@@ -469,14 +488,17 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
       }
     });
 
+    const snrValues = Array.from(allSnrSet).sort((a, b) => a - b);
+    const randomBaselinePct = Number(((runDetail.comparative_curves.random_baseline ?? 1 / 3) * 100).toFixed(2));
+
     // Add Random Guess Baseline (33.33%)
     if (snrValues.length > 0) {
       traces.push({
         x: [snrValues[0], snrValues[snrValues.length - 1]],
-        y: [33.33, 33.33],
+        y: [randomBaselinePct, randomBaselinePct],
         type: 'scatter',
         mode: 'lines',
-        name: 'Đoán ngẫu nhiên (33.3%)',
+        name: `Đoán ngẫu nhiên (${randomBaselinePct.toFixed(1)}%)`,
         line: { color: '#94a3b8', width: 1.8, dash: 'dot' },
       });
     }
@@ -489,6 +511,13 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
 
   return (
     <div>
+      <label className="form-group" style={{ display: 'block', maxWidth: 300 }}>
+        <span className="form-label">Chế độ làm việc</span>
+        <select className="form-select" value={workflow} onChange={(event) => setWorkflow(event.target.value as typeof workflow)}>
+          <option value="scenarios">Thí nghiệm TH1 · TH2 · TH5</option>
+          <option value="single">Một dataset</option>
+        </select>
+      </label>
       {/* Navigation Tabs */}
       <div className="sub-tabs" style={{ marginBottom: 16 }}>
         <button
@@ -503,14 +532,14 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
           className={`sub-tab-btn ${activeArea === 'train' ? 'active' : ''}`}
           onClick={() => setActiveArea('train')}
         >
-          Khu vực 2: Huấn luyện & Đánh giá
+          Khu vực 2: Huấn luyện
         </button>
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'compare' ? 'active' : ''}`}
           onClick={() => setActiveArea('compare')}
         >
-          Khu vực 3: So sánh bộ thu
+          Khu vực 3: Đánh giá & So sánh
         </button>
         <button
           type="button"
@@ -520,12 +549,17 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
           Trực quan CNN
         </button>
       </div>
-      {activeArea === 'flow' && <CnnFlowView datasets={datasets} runs={cnnRuns} />}
+      <div hidden={singleDataset}>
+        <CnnScenarioExperiment datasets={datasets} active={!singleDataset} area={activeArea}
+          activeConfig={activeConfig} onDatasetsChanged={onDatasetsChanged}
+          onRunCompleted={onRunCompleted} onGoTo={setActiveArea} />
+      </div>
+      {singleDataset && activeArea === 'flow' && <CnnFlowView datasets={datasets} runs={cnnRuns} />}
 
       {/* ========================================================================= */}
       {/* KHU VỰC 1: DỮ LIỆU & PHÂN TÁCH SPLIT                                      */}
       {/* ========================================================================= */}
-      {activeArea === 'dataset' && (
+      {singleDataset && activeArea === 'dataset' && (
         <div className="card">
           <div className="card-header">
             <h2 className="card-title">Tập dữ liệu & Phân tách Train / Val / Test</h2>
@@ -545,7 +579,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
               <option value="">-- Chọn bộ dữ liệu --</option>
               {datasets.map((ds) => (
                 <option key={ds.dataset_id} value={ds.dataset_id}>
-                  {ds.name} ({ds.total_samples?.toLocaleString('vi-VN')} khung)
+                  {ds.name}
                 </option>
               ))}
             </select>
@@ -681,7 +715,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
       {/* ========================================================================= */}
       {/* KHU VỰC 2: HUẤN LUYỆN & ĐÁNH GIÁ MẠNG CNN TRÊN 3 NHÁNH A / B / C           */}
       {/* ========================================================================= */}
-      {activeArea === 'train' && (
+      {singleDataset && activeArea === 'train' && (
         <div>
           {/* Active Job Progress Card */}
           {activeJob && (activeJob.status === 'running' || activeJob.status === 'queued') && (
@@ -786,7 +820,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                   >
                     {datasets.map((ds) => (
                       <option key={ds.dataset_id} value={ds.dataset_id}>
-                        {ds.name} ({ds.total_samples} khung)
+                        {ds.name}
                       </option>
                     ))}
                   </select>
@@ -1113,6 +1147,8 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           const br = runDetail.branch_details[b];
                           const brClass = `branch-card-${b}`;
                           const brColor = b === 'A' ? '#2563eb' : b === 'B' ? '#ea580c' : '#7c3aed';
+                          const agg = runDetail.seed_aggregate?.[b];
+                          const seedCount = agg?.overall_accuracy?.seed_count ?? 0;
                           return (
                             <div key={b} className={`card ${brClass}`} style={{ marginTop: 0 }}>
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1130,6 +1166,11 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                                 <span>F1: <strong className="mono">{br?.metrics?.macro_f1?.toFixed(3) ?? 'N/A'}</strong></span>
                                 <span>N: <strong className="mono">{br?.metrics?.total_samples ?? 'N/A'}</strong></span>
                               </div>
+                              {seedCount > 1 && agg?.overall_accuracy?.mean !== null && (
+                                <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 4, borderTop: '1px dashed #e2e8f0', paddingTop: 4 }}>
+                                  TB {seedCount} seed: <strong className="mono">{(agg.overall_accuracy.mean * 100).toFixed(1)}% ± {(agg.overall_accuracy.std * 100).toFixed(1)}%</strong>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -1180,94 +1221,38 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                           yaxis: { title: 'Accuracy (%)', range: [0, 105], gridcolor: '#e2e8f0' },
                         }}
                       />
-                    </div>
-                  )}
 
-                  {/* Sub-tab 3: Confusion Matrix */}
-                  {resultSubTab === 'confusion' && (
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          {(['A', 'B', 'C'] as const).map((b) => (
-                            <button
-                              key={b}
-                              type="button"
-                              className={`btn btn-sm ${selectedBranchView === b ? 'btn-primary' : ''}`}
-                              onClick={() => setSelectedBranchView(b)}
-                              disabled={!runDetail.branch_details[b]}
-                            >
-                              Nhánh {b}
-                            </button>
-                          ))}
-                        </div>
-
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className={`btn btn-sm ${cmMode === 'norm' ? 'btn-primary' : ''}`}
-                            onClick={() => setCmMode('norm')}
-                          >
-                            Tỷ lệ (%)
-                          </button>
-                          <button
-                            type="button"
-                            className={`btn btn-sm ${cmMode === 'counts' ? 'btn-primary' : ''}`}
-                            onClick={() => setCmMode('counts')}
-                          >
-                            Số mẫu
-                          </button>
-                        </div>
-                      </div>
-
-                      {activeBranchDetail && (activeBranchDetail.confusion_matrix_raw || activeBranchDetail.confusion_matrix_norm) ? (
-                        <div style={{ maxWidth: 480, margin: '0 auto' }}>
+                      {runDetail.latency_benchmark && Object.keys(runDetail.latency_benchmark).length > 0 && (
+                        <div style={{ marginTop: 14 }}>
+                          <div style={{ fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                            Đối chiếu độ trễ suy luận (Batch = 1)
+                          </div>
                           <div className="table-wrap">
-                            <table className="data-table" style={{ textAlign: 'center' }}>
+                            <table className="data-table">
                               <thead>
                                 <tr>
-                                  <th style={{ width: 130 }}>Thực tế \ Dự đoán</th>
-                                  {runDetail.class_names?.map((cName) => (
-                                    <th key={cName} style={{ textAlign: 'center', fontWeight: 700 }}>
-                                      {cName}
-                                    </th>
-                                  ))}
+                                  <th>Nhánh</th>
+                                  <th>Thiết bị</th>
+                                  <th>CNN forward (TB / p95)</th>
+                                  <th>Toàn nhánh DSP + CNN (TB / p95)</th>
+                                  <th>Chi phí DSP</th>
                                 </tr>
                               </thead>
                               <tbody>
-                                {runDetail.class_names?.map((trueName, rowIdx) => {
-                                  const rawRow = activeBranchDetail.confusion_matrix_raw?.[rowIdx] || [];
-                                  const normRow = activeBranchDetail.confusion_matrix_norm?.[rowIdx] || [];
+                                {(['A', 'B', 'C'] as const).map((b) => {
+                                  const lat = runDetail.latency_benchmark?.[b];
+                                  if (!lat) return null;
                                   return (
-                                    <tr key={trueName}>
-                                      <td style={{ fontWeight: 700, textAlign: 'left', background: '#f8fafc' }}>
-                                        {trueName}
+                                    <tr key={b}>
+                                      <td style={{ fontWeight: 700 }}>Nhánh {b}</td>
+                                      <td className="mono">{lat.device.toUpperCase()}</td>
+                                      <td className="mono">
+                                        {lat.cnn_forward.mean_ms.toFixed(3)} / {lat.cnn_forward.p95_ms.toFixed(3)} ms
                                       </td>
-                                      {runDetail.class_names?.map((_, colIdx) => {
-                                        const countVal = rawRow[colIdx] ?? 0;
-                                        const normVal = (normRow[colIdx] ?? 0) * 100;
-                                        const isDiagonal = rowIdx === colIdx;
-                                        const bgAlpha = Math.min(1, Math.max(0.08, normVal / 100));
-                                        const cellBg = isDiagonal
-                                          ? `rgba(22, 163, 74, ${bgAlpha})`
-                                          : normVal > 0
-                                          ? `rgba(220, 38, 38, ${bgAlpha * 0.5})`
-                                          : '#ffffff';
-
-                                        return (
-                                          <td
-                                            key={colIdx}
-                                            style={{
-                                              background: cellBg,
-                                              fontWeight: isDiagonal ? 700 : 400,
-                                              color: isDiagonal && bgAlpha > 0.5 ? '#ffffff' : '#0f172a',
-                                              padding: '12px 14px',
-                                            }}
-                                            className="mono"
-                                          >
-                                            {cmMode === 'norm' ? `${normVal.toFixed(1)}%` : countVal}
-                                          </td>
-                                        );
-                                      })}
+                                      <td className="mono" style={{ fontWeight: 600 }}>
+                                        {lat.branch_pipeline.mean_ms.toFixed(3)} / {lat.branch_pipeline.p95_ms.toFixed(3)} ms
+                                      </td>
+                                      <td className="mono">{lat.dsp_overhead_mean_ms.toFixed(3)} ms</td>
                                     </tr>
                                   );
                                 })}
@@ -1275,13 +1260,182 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                             </table>
                           </div>
                         </div>
-                      ) : (
-                        <div style={{ padding: '24px 12px', textAlign: 'center', color: '#64748b' }}>
-                          Chưa có ma trận nhầm lẫn cho Nhánh {selectedBranchView}.
-                        </div>
                       )}
                     </div>
                   )}
+
+                  {/* Sub-tab 3: Confusion Matrix & Per-Class Metrics */}
+                  {resultSubTab === 'confusion' && (() => {
+                    const chMap = activeBranchDetail?.confusion_matrices_by_channel || {};
+                    const useCh = cmChannelFilter !== 'overall' && !!chMap[cmChannelFilter];
+                    const activeRaw = useCh
+                      ? chMap[cmChannelFilter]?.raw || []
+                      : activeBranchDetail?.confusion_matrix_raw || [];
+                    const activeNorm = useCh
+                      ? chMap[cmChannelFilter]?.norm || []
+                      : activeBranchDetail?.confusion_matrix_norm || [];
+                    const perClass =
+                      cmChannelFilter === 'overall'
+                        ? activeBranchDetail?.metrics?.per_class
+                        : activeBranchDetail?.metrics?.per_class_by_channel?.[cmChannelFilter];
+
+                    return (
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {(['A', 'B', 'C'] as const).map((b) => (
+                              <button
+                                key={b}
+                                type="button"
+                                className={`btn btn-sm ${selectedBranchView === b ? 'btn-primary' : ''}`}
+                                onClick={() => setSelectedBranchView(b)}
+                                disabled={!runDetail.branch_details[b]}
+                              >
+                                Nhánh {b}
+                              </button>
+                            ))}
+                            <span style={{ color: '#cbd5e1', alignSelf: 'center' }}>|</span>
+                            {(['overall', 'awgn', 'rayleigh'] as const).map((chKey) => {
+                              const hasCh = chKey === 'overall' || !!chMap[chKey];
+                              const label = chKey === 'overall' ? 'Tổng hợp' : chKey === 'awgn' ? 'AWGN' : 'Rayleigh';
+                              return (
+                                <button
+                                  key={chKey}
+                                  type="button"
+                                  className={`btn btn-sm ${cmChannelFilter === chKey ? 'btn-primary' : ''}`}
+                                  disabled={!hasCh}
+                                  onClick={() => setCmChannelFilter(chKey)}
+                                >
+                                  {label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${cmMode === 'norm' ? 'btn-primary' : ''}`}
+                              onClick={() => setCmMode('norm')}
+                            >
+                              Tỷ lệ (%)
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${cmMode === 'counts' ? 'btn-primary' : ''}`}
+                              onClick={() => setCmMode('counts')}
+                            >
+                              Số mẫu
+                            </button>
+                          </div>
+                        </div>
+
+                        {activeBranchDetail && (activeRaw.length > 0 || activeNorm.length > 0) ? (
+                          <div>
+                            <div style={{ maxWidth: 480, margin: '0 auto' }}>
+                              <div className="table-wrap">
+                                <table className="data-table" style={{ textAlign: 'center' }}>
+                                  <thead>
+                                    <tr>
+                                      <th style={{ width: 130 }}>Thực tế \ Dự đoán</th>
+                                      {runDetail.class_names?.map((cName) => (
+                                        <th key={cName} style={{ textAlign: 'center', fontWeight: 700 }}>
+                                          {cName}
+                                        </th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {runDetail.class_names?.map((trueName, rowIdx) => {
+                                      const rawRow = activeRaw[rowIdx] || [];
+                                      const normRow = activeNorm[rowIdx] || [];
+                                      return (
+                                        <tr key={trueName}>
+                                          <td style={{ fontWeight: 700, textAlign: 'left', background: '#f8fafc' }}>
+                                            {trueName}
+                                          </td>
+                                          {runDetail.class_names?.map((_, colIdx) => {
+                                            const countVal = rawRow[colIdx] ?? 0;
+                                            const rawNormCell = normRow[colIdx];
+                                            const isNa = rawNormCell === null || rawNormCell === undefined;
+                                            const normVal = isNa ? 0 : rawNormCell;
+                                            const isDiagonal = rowIdx === colIdx;
+                                            const bgAlpha = Math.min(1, Math.max(0.08, normVal / 100));
+                                            const cellBg = isNa
+                                              ? '#f8fafc'
+                                              : isDiagonal
+                                              ? `rgba(22, 163, 74, ${bgAlpha})`
+                                              : normVal > 0
+                                              ? `rgba(220, 38, 38, ${bgAlpha * 0.5})`
+                                              : '#ffffff';
+
+                                            return (
+                                              <td
+                                                key={colIdx}
+                                                style={{
+                                                  background: cellBg,
+                                                  fontWeight: isDiagonal ? 700 : 400,
+                                                  color: isDiagonal && bgAlpha > 0.5 && !isNa ? '#ffffff' : '#0f172a',
+                                                  padding: '12px 14px',
+                                                }}
+                                                className="mono"
+                                              >
+                                                {cmMode === 'norm' ? (isNa ? 'N/A' : `${normVal.toFixed(1)}%`) : countVal}
+                                              </td>
+                                            );
+                                          })}
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+
+                            {perClass && Object.keys(perClass).length > 0 && (
+                              <div style={{ maxWidth: 560, margin: '16px auto 0' }}>
+                                <div style={{ fontSize: 13, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                                  Chỉ số phân loại theo từng lớp — Nhánh {selectedBranchView}
+                                </div>
+                                <div className="table-wrap">
+                                  <table className="data-table">
+                                    <thead>
+                                      <tr>
+                                        <th>Lớp điều chế</th>
+                                        <th>Precision</th>
+                                        <th>Recall</th>
+                                        <th>F1-score</th>
+                                        <th>Số mẫu</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {runDetail.class_names?.map((cName) => {
+                                        const cStat = perClass[cName];
+                                        if (!cStat) return null;
+                                        return (
+                                          <tr key={cName}>
+                                            <td style={{ fontWeight: 700 }}>{cName}</td>
+                                            <td className="mono">{(cStat.precision * 100).toFixed(2)}%</td>
+                                            <td className="mono">{(cStat.recall * 100).toFixed(2)}%</td>
+                                            <td className="mono" style={{ fontWeight: 600 }}>{cStat.f1.toFixed(4)}</td>
+                                            <td className="mono">{cStat.support}</td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div style={{ padding: '24px 12px', textAlign: 'center', color: '#64748b' }}>
+                            Chưa có ma trận nhầm lẫn cho Nhánh {selectedBranchView}.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -1292,7 +1446,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
       {/* ========================================================================= */}
       {/* KHU VỰC 3: SO SÁNH BỘ THU (KHÔNG CNN VS CÓ CNN)                           */}
       {/* ========================================================================= */}
-      {activeArea === 'compare' && (
+      {singleDataset && activeArea === 'compare' && (
         <div>
           <div className="card">
             <div className="card-header">
@@ -1340,7 +1494,7 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                   </div>
 
                   <div className="form-group">
-                    <label className="form-label">Kênh & SNR (dB)</label>
+                    <label className="form-label">Kênh · SNR (dB) · Seed</label>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <select
                         className="form-select"
@@ -1356,8 +1510,16 @@ export const CnnPage: React.FC<CnnPageProps> = ({ datasets, initialReadiness }) 
                         className="form-input mono"
                         value={compareSnrDb}
                         onChange={(e) => setCompareSnrDb(Number(e.target.value))}
-                        style={{ flex: 1 }}
+                        style={{ flex: 0.9 }}
                         title="SNR (dB)"
+                      />
+                      <input
+                        type="number"
+                        className="form-input mono"
+                        value={compareSeed}
+                        onChange={(e) => setCompareSeed(Number(e.target.value))}
+                        style={{ flex: 1 }}
+                        title="Seed ngẫu nhiên của khung mô phỏng"
                       />
                     </div>
                   </div>

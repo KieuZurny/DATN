@@ -51,14 +51,17 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument(
         "--config",
         type=str,
-        default="Cnn/configs/cnn_smoke.json",
-        help="Path to training JSON configuration file (default: Cnn/configs/cnn_smoke.json)",
+        help="Training JSON configuration (smoke by default; baseline architecture for three scenarios).",
     )
-    train_parser.add_argument(
+    train_data = train_parser.add_mutually_exclusive_group(required=True)
+    train_data.add_argument(
         "--data",
         type=str,
-        required=True,
         help="Path to .npz dataset file (e.g. data/smoke/cnn_smoke_216_v1/ofdm_baseline_demo.npz)",
+    )
+    train_data.add_argument(
+        "--scenario-data", nargs=3, metavar="TH=PATH",
+        help="Three dataset assignments (TH1=... TH2=... TH5=...) for batch-interleaved training.",
     )
     train_parser.add_argument(
         "--branches",
@@ -75,8 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument(
         "--output-dir",
         type=str,
-        default="outputs/cnn/smoke",
-        help="Output directory to save checkpoints, metrics, and figures (default: outputs/cnn/smoke)",
+        help="Output directory (defaults to outputs/cnn/smoke or outputs/cnn/scenarios).",
     )
     train_parser.add_argument(
         "--device",
@@ -114,8 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--data",
         type=str,
-        required=True,
-        help="Path to .npz dataset file to evaluate against.",
+        help="Dataset path for a single-dataset run. Omit for all test sets in a three-scenario run.",
     )
     eval_parser.add_argument(
         "--split",
@@ -130,6 +131,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "cpu", "cuda"],
         default="auto",
         help="Compute device for inference (default: auto).",
+    )
+    eval_parser.add_argument(
+        "--latency-runs",
+        type=int,
+        default=50,
+        help="Number of timed iterations for CNN & branch latency benchmark (0 to disable, default: 50).",
     )
 
     return parser
@@ -147,12 +154,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     elif args.command == "train":
-        cfg_p = resolve_project_path(args.config)
-        if not cfg_p.is_file():
-            print(f"Error: Config file not found at '{cfg_p}'", file=sys.stderr)
-            return 1
-
-        config = TrainConfig.from_json(cfg_p)
+        config = TrainConfig() if args.scenario_data and not args.config else TrainConfig.from_json(
+            resolve_project_path(args.config or "Cnn/configs/cnn_smoke.json")
+        )
 
         # Apply CLI overrides
         if args.branches is not None:
@@ -170,6 +174,16 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         config.validate()
 
+        if args.scenario_data:
+            from Cnn.scenario_experiment import train_scenarios
+            assignments = [item.partition("=") for item in args.scenario_data]
+            if any(not name or not sep or not path for name, sep, path in assignments):
+                raise ValueError("Use --scenario-data TH1=path TH2=path TH5=path")
+            train_scenarios(
+                {name: path for name, _, path in assignments}, config, args.output_dir or "outputs/cnn/scenarios",
+            )
+            return 0
+
         data_p = resolve_project_path(args.data)
         if not data_p.is_file():
             print(f"Error: Dataset file not found at '{data_p}'", file=sys.stderr)
@@ -178,7 +192,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         train_pipeline(
             data_path=data_p,
             config=config,
-            output_dir=args.output_dir,
+            output_dir=args.output_dir or "outputs/cnn/smoke",
         )
         return 0
 
@@ -188,6 +202,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(f"Error: Run directory not found at '{r_dir}'", file=sys.stderr)
             return 1
 
+        if args.data is None and (r_dir / "scenario_manifest.json").is_file() and args.split == "test":
+            from Cnn.scenario_experiment import evaluate_scenarios
+            evaluate_scenarios(r_dir, device=args.device)
+            return 0
+        if args.data is None:
+            raise ValueError("Specify --data for a single-dataset evaluation or use the recorded test scenarios.")
         data_p = resolve_project_path(args.data)
         if not data_p.is_file():
             print(f"Error: Dataset file not found at '{data_p}'", file=sys.stderr)
@@ -198,6 +218,8 @@ def _dispatch(args: argparse.Namespace) -> int:
             data_path=data_p,
             split=args.split,
             device=args.device,
+            measure_latency=args.latency_runs > 0,
+            latency_runs=max(0, int(args.latency_runs)),
         )
         if res.get("status") == "empty_split":
             return 2

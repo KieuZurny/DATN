@@ -22,7 +22,7 @@ import platform
 import random
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -87,7 +87,7 @@ def get_library_versions() -> Dict[str, str]:
 
 def train_one_epoch(
     model: nn.Module,
-    dataloader: torch.utils.data.DataLoader,
+    dataloader: Iterable,
     criterion: nn.Module,
     optimizer: optim.Optimizer,
     device: torch.device,
@@ -147,10 +147,16 @@ def evaluate_split(
     Returns:
         Tuple of (weighted_average_loss, weighted_average_accuracy).
     """
+    metrics = _validation_metrics(model, dataloader, criterion, device)
+    return metrics["loss"], metrics["accuracy"]
+
+
+def _validation_metrics(model, dataloader, criterion, device, class_count=None):
     model.eval()
     total_loss_sum = 0.0
     total_correct = 0
     total_samples = 0
+    confusion = torch.zeros((class_count, class_count), dtype=torch.long, device=device) if class_count else None
 
     with torch.no_grad():
         for batch in dataloader:
@@ -165,6 +171,8 @@ def evaluate_split(
                 raise FloatingPointError(f"Validation loss is non-finite: {loss.item()}")
 
             preds = torch.argmax(logits, dim=-1)
+            if confusion is not None:
+                confusion += torch.bincount(y * class_count + preds, minlength=class_count ** 2).reshape_as(confusion)
             total_correct += int(torch.sum(preds == y).item())
             total_loss_sum += float(loss.item()) * current_bs
             total_samples += current_bs
@@ -174,7 +182,45 @@ def evaluate_split(
 
     val_loss = total_loss_sum / total_samples
     val_acc = total_correct / total_samples
-    return float(val_loss), float(val_acc)
+    metrics = {"loss": float(val_loss), "accuracy": float(val_acc)}
+    if confusion is not None:
+        support = confusion.sum(0) + confusion.sum(1)
+        metrics["macro_f1"] = float((2.0 * confusion.diag() / support.clamp(min=1)).mean().item())
+    return metrics
+
+
+def _scenario_stream(
+    loader: torch.utils.data.DataLoader,
+    rounds: int,
+    generator: Optional[torch.Generator] = None,
+):
+    """Yield `rounds` shuffled batches, cycling smaller datasets with uniform batch size."""
+    if len(loader) >= rounds or not loader.batch_size:
+        yield from loader
+        return
+    ds = loader.dataset
+    n = len(ds)
+    bs = min(int(loader.batch_size), n)
+    needed = rounds * bs
+    perms = []
+    total = 0
+    while total < needed:
+        perms.append(torch.randperm(n, generator=generator))
+        total += n
+    indices = torch.cat(perms)[:needed]
+    collate = loader.collate_fn
+    for idx in range(rounds):
+        chunk = indices[idx * bs : (idx + 1) * bs].tolist()
+        yield collate([ds[i] for i in chunk])
+
+
+def _balanced_batches(loaders, generator: Optional[torch.Generator] = None):
+    """Visit each scenario once per round without small remainder batches on cycled datasets."""
+    rounds = max(map(len, loaders.values()))
+    streams = {name: iter(_scenario_stream(loader, rounds, generator)) for name, loader in loaders.items()}
+    for _ in range(rounds):
+        for name in loaders:
+            yield next(streams[name])
 
 
 def train_single_branch(
@@ -189,6 +235,8 @@ def train_single_branch(
     device: torch.device,
     metadata_info: Dict[str, Any],
     progress_callback: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    *,
+    scenario_splits: Optional[Dict[str, Tuple[OFDMDataset, OFDMDataset]]] = None,
 ) -> Dict[str, Any]:
     """Train one branch; callback False cancels after saving the best completed epoch."""
     config.validate()
@@ -214,20 +262,19 @@ def train_single_branch(
     # 1. Reset seed and generator for this branch so shuffle order and dropout are controlled
     gen = set_seed(seed)
 
-    train_loader = create_dataloader(
-        train_ds,
-        batch_size=config.batch_size,
-        shuffle=True,
-        generator=gen,
-        num_workers=config.num_workers,
-    )
-
-    val_loader = create_dataloader(
-        val_ds,
-        batch_size=config.batch_size,
-        shuffle=False,
-        num_workers=config.num_workers,
-    )
+    splits = scenario_splits or {"default": (train_ds, val_ds)}
+    train_loaders = {
+        name: create_dataloader(training, batch_size=config.batch_size, shuffle=True,
+                                generator=gen, num_workers=config.num_workers)
+        for name, (training, _) in splits.items()
+    }
+    val_loaders = {
+        name: create_dataloader(validation, batch_size=config.batch_size, shuffle=False,
+                                num_workers=config.num_workers)
+        for name, (_, validation) in splits.items()
+    }
+    batches_per_scenario = max(map(len, train_loaders.values()))
+    native_batches_per_scenario = {name: len(loader) for name, loader in train_loaders.items()}
 
     # 2. Instantiate model and load the exact shared initial state
     K = len(class_names)
@@ -256,8 +303,10 @@ def train_single_branch(
     best_val_acc = 0.0
     best_epoch = 0
     best_model_state: Optional[Dict[str, torch.Tensor]] = None
+    best_rank = (float("-inf"), float("-inf"))
+    best_scenario_metrics = {}
     epochs_no_improve = 0
-    stopping_reference_loss = float("inf")
+    stopping_rank = (float("-inf"), float("-inf"))
     status = "success"
 
     print(f"--- Training Branch {branch} (Seed {seed}) on {device} ---")
@@ -267,8 +316,21 @@ def train_single_branch(
 
     for epoch in range(1, config.max_epochs + 1):
         t0 = time.time()
-        train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device)
-        val_loss, val_acc = evaluate_split(model, val_loader, criterion, device)
+        batches = _balanced_batches(train_loaders, gen) if scenario_splits else train_loaders["default"]
+        train_loss, train_acc = train_one_epoch(model, batches, criterion, optimizer, device)
+        scenario_metrics = {}
+        if scenario_splits:
+            scenario_metrics = {
+                name: _validation_metrics(model, loader, criterion, device, K)
+                for name, loader in val_loaders.items()
+            }
+            val_loss = sum(m["loss"] for m in scenario_metrics.values()) / len(scenario_metrics)
+            val_acc = sum(m["accuracy"] for m in scenario_metrics.values()) / len(scenario_metrics)
+            scores = [m["macro_f1"] for m in scenario_metrics.values()]
+            rank = (min(scores), sum(scores) / len(scores))
+        else:
+            val_loss, val_acc = evaluate_split(model, val_loaders["default"], criterion, device)
+            rank = (-val_loss, 0.0)
         epoch_dur = time.time() - t0
 
         rec = {
@@ -280,7 +342,12 @@ def train_single_branch(
             "lr": float(optimizer.param_groups[0]["lr"]),
             "time_sec": epoch_dur,
         }
-        history.append(rec)
+        if scenario_splits:
+            rec.update(val_macro_f1_worst=rank[0], val_macro_f1_mean=rank[1])
+            for name, metrics in scenario_metrics.items():
+                rec.update({f"{name}_val_{key}": value for key, value in metrics.items()})
+                rec[f"{name}_train_batches"] = batches_per_scenario
+                rec[f"{name}_native_batches"] = native_batches_per_scenario[name]
 
         print(
             f"  Epoch {epoch:02d}/{config.max_epochs:02d} [{epoch_dur:.2f}s] - "
@@ -289,22 +356,32 @@ def train_single_branch(
             end="",
         )
 
-        # The checkpoint is always the absolute minimum validation loss.
-        # min_delta controls patience only; it must not discard a better model.
-        if val_loss < best_val_loss:
+        improved = rank > best_rank
+        if improved:
+            best_rank = rank
+            best_scenario_metrics = scenario_metrics
             best_val_loss = val_loss
             best_val_acc = val_acc
             best_epoch = epoch
             best_model_state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
-            print(" * [Best Validation Loss]")
+            print(" * [Best Worst-case Macro-F1]" if scenario_splits else " * [Best Validation Loss]")
         else:
             print()
 
-        if (stopping_reference_loss - val_loss) > config.min_delta:
-            stopping_reference_loss = val_loss
+        sig_primary = rank[0] - stopping_rank[0] > config.min_delta
+        sig_tiebreak = (
+            bool(scenario_splits)
+            and rank[0] >= stopping_rank[0]
+            and rank[1] - stopping_rank[1] > config.min_delta
+        )
+        if sig_primary or sig_tiebreak:
+            stopping_rank = rank
             epochs_no_improve = 0
         else:
             epochs_no_improve += 1
+        if scenario_splits:
+            rec["best_epoch"] = best_epoch
+        history.append(rec)
 
         # Account for the completed epoch before honoring cancellation, including
         # its best weights. Cancellation takes precedence over early stopping.
@@ -364,6 +441,18 @@ def train_single_branch(
         },
         "library_versions": get_library_versions(),
     }
+    scenario_summary = {}
+    if scenario_splits:
+        scenario_summary = {
+            "checkpoint_metric": "worst_val_macro_f1",
+            "scenario_datasets": metadata_info["scenario_datasets"],
+            "best_val_macro_f1_worst": best_rank[0],
+            "best_val_macro_f1_mean": best_rank[1],
+            "best_validation_by_scenario": best_scenario_metrics,
+            "train_batches_per_scenario": {name: batches_per_scenario for name in splits},
+            "native_batches_per_scenario": native_batches_per_scenario,
+        }
+        checkpoint_payload.update(scenario_summary)
     torch.save(checkpoint_payload, branch_dir / "best.pt")
 
     # 4. Save history files
@@ -394,6 +483,7 @@ def train_single_branch(
         "val_samples": len(val_ds),
         "train_frame_ids": train_ds.frame_ids.tolist(),
         "val_frame_ids": val_ds.frame_ids.tolist(),
+        **scenario_summary,
     }
     with open(branch_dir / "run_metadata.json", "w", encoding="utf-8") as f:
         json.dump(run_meta, f, indent=2)
@@ -408,6 +498,7 @@ def train_single_branch(
         "total_epochs": len(history),
         "training_time_sec": total_training_time,
         "checkpoint_path": str(branch_dir / "best.pt"),
+        **scenario_summary,
     }
 
 

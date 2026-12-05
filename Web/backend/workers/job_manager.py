@@ -12,6 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
+import json
 import time
 import traceback
 from typing import Any, Dict
@@ -55,6 +56,7 @@ SUPPORTED_JOB_TYPES = {
     "dataset_validate",
     "cnn_train",
     "cnn_evaluate",
+    "cnn_benchmark",
 }
 
 class JobManager:
@@ -213,6 +215,8 @@ class JobManager:
             return f"Huấn luyện CNN (Nhánh {br_str}, {req.get('epochs', 30)} vòng)"
         elif job_type == "cnn_evaluate":
             return f"Đánh giá CNN trên tập {req.get('split', 'test').upper()}"
+        elif job_type == "cnn_benchmark":
+            return "Đo độ trễ các checkpoint CNN trên CPU"
         return f"Tác vụ {job_type}"
 
     def _extract_effective_snrs(self, job_type: str, req: Dict[str, Any], cfg_obj: Any) -> list:
@@ -267,6 +271,8 @@ class JobManager:
                 self._run_cnn_train_job(job_id, run_id, req)
             elif job_type == "cnn_evaluate":
                 self._run_cnn_evaluate_job(job_id, run_id, req)
+            elif job_type == "cnn_benchmark":
+                self._run_cnn_benchmark_job(job_id, run_id, req)
 
             if self.is_cancel_requested(job_id):
                 self._finalize_cancelled(job_id, run_id, started_iso, start_perf, "Đã hủy tác vụ.")
@@ -283,6 +289,9 @@ class JobManager:
                     "duration_sec": duration,
                 },
             )
+            if job_type == "cnn_train" and req.get("scenario_dataset_ids"):
+                from Web.backend.services.cnn_records import refresh_best_cnn_runs
+                refresh_best_cnn_runs()
             update_job(
                 job_id,
                 {
@@ -688,6 +697,9 @@ class JobManager:
         )
 
     def _run_cnn_train_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        if "scenario_dataset_ids" in req:
+            self._run_cnn_scenario_training(job_id, run_id, req)
+            return
         from Web.backend.adapters.cnn_adapter import PyTorchTrainerAdapter
         from Web.backend.adapters.cnn_contract import DatasetManifest, TrainConfig as WebTrainConfig
         from Web.backend.repositories.db import get_dataset_record, register_artifact
@@ -828,9 +840,22 @@ class JobManager:
 
         eval_info = train_res.get("evaluation", {})
         eval_results = eval_info.get("results", {})
-        for k_br, val_br in eval_results.items():
-            metrics_summary[f"test_accuracy_{val_br.get('branch')}"] = val_br.get("overall_accuracy")
-            metrics_summary[f"macro_f1_{val_br.get('branch')}"] = val_br.get("macro_f1")
+        acc_vals, f1_vals = [], []
+        for _, val_br in eval_results.items():
+            b_name = val_br.get("branch")
+            acc = val_br.get("overall_accuracy")
+            mf1 = val_br.get("macro_f1")
+            if b_name:
+                metrics_summary[f"test_accuracy_{b_name}"] = acc
+                metrics_summary[f"macro_f1_{b_name}"] = mf1
+            if isinstance(acc, (int, float)):
+                acc_vals.append(float(acc))
+            if isinstance(mf1, (int, float)):
+                f1_vals.append(float(mf1))
+        if acc_vals:
+            metrics_summary["accuracy"] = max(acc_vals)
+        if f1_vals:
+            metrics_summary["macro_f1"] = max(f1_vals)
 
         update_run(
             run_id,
@@ -859,6 +884,168 @@ class JobManager:
             },
         )
 
+    def _run_cnn_scenario_training(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        from Cnn.config import TrainConfig
+        from Cnn.scenario_experiment import SCENARIOS, train_scenarios
+        from Web.backend.repositories.db import get_dataset_record
+
+        ids = req["scenario_dataset_ids"]
+        if not isinstance(ids, dict) or set(ids) != set(SCENARIOS) or any(
+            not isinstance(value, str) or not value for value in ids.values()
+        ):
+            raise ValueError("Hãy chọn đầy đủ dataset TH1, TH2 và TH5.")
+        if len(set(ids.values())) != len(SCENARIOS):
+            raise ValueError("Hãy chọn ba dataset khác nhau.")
+        paths = {}
+        for scenario, dataset_id in ids.items():
+            record = get_dataset_record(dataset_id)
+            if not record:
+                raise ValueError(f"{scenario}: không tìm thấy dataset {dataset_id}.")
+            paths[scenario] = record["npz_path"]
+        branch = req.get("branch")
+        if branch not in ("A", "B", "C", "ALL"):
+            raise ValueError("Chọn nhánh A, B, C hoặc cả ba nhánh để huấn luyện.")
+        branches = ["A", "B", "C"] if branch == "ALL" else [branch]
+        if req.get("optimizer", "adam") != "adam":
+            raise ValueError("Huấn luyện theo kịch bản dùng Adam.")
+
+        cfg = TrainConfig(
+            branches=branches, training_seeds=[req.get("seed", 2026)],
+            max_epochs=req.get("epochs", 50), batch_size=req.get("batch_size", 64),
+            learning_rate=req.get("learning_rate", 0.001), device=req.get("device", "auto"),
+            patience=req.get("early_stopping_patience", 8),
+        )
+        out_dir = get_cnn_runs_dir() / run_id
+
+        def on_epoch(info):
+            if self.is_cancel_requested(job_id):
+                return False
+            values = " · ".join(f"{key}: {info[f'{key}_val_macro_f1']:.1%}" for key in SCENARIOS)
+            branch_index = branches.index(info["branch"])
+            completed = branch_index * cfg.max_epochs + info["epoch"]
+            total = len(branches) * cfg.max_epochs
+            update_job(job_id, {
+                "current_step": (
+                    f"Nhánh {info['branch']} ({branch_index + 1}/{len(branches)}) · Epoch {info['epoch']} · {values} · "
+                    f"Thấp nhất: {info['val_macro_f1_worst']:.1%} · Tốt nhất: epoch {info['best_epoch']}"
+                ),
+                "completed_units": completed, "total_units": total,
+                "progress_ratio": 0.9 * completed / total,
+            })
+            return True
+
+        try:
+            result = train_scenarios(paths, cfg, out_dir, dataset_ids=ids, progress_callback=on_epoch)
+            if result["status"] == "cancelled":
+                return
+            self._evaluate_cnn_scenarios(job_id, run_id, out_dir, out_dir, device=cfg.device, progress_start=0.9)
+        finally:
+            self._register_cnn_scenario_artifacts(run_id, out_dir)
+
+    def _register_cnn_scenario_artifacts(self, run_id: str, directory: Path) -> None:
+        types = {
+            ".pt": ("checkpoint", "application/octet-stream"),
+            ".png": ("figure", "image/png"),
+            ".csv": ("data", "text/csv"),
+            ".json": ("metrics", "application/json"),
+        }
+        for path in sorted(directory.rglob("*")):
+            if path.is_file() and path.suffix in types:
+                kind, mime = types[path.suffix]
+                register_artifact(
+                    artifact_id=f"art_cnn_{uuid.uuid4().hex[:10]}", name=path.relative_to(directory).as_posix(),
+                    kind=kind, mime_type=mime, file_path=path, run_id=run_id,
+                )
+
+    def _evaluate_cnn_scenarios(self, job_id, run_id, source, output, *, device="auto", target_run_id=None,
+                                progress_start=0.0):
+        from Cnn.scenario_experiment import evaluate_scenarios
+
+        def on_progress(completed, total):
+            if self.is_cancel_requested(job_id):
+                return False
+            update_job(job_id, {
+                "current_step": f"Đang đánh giá trên tập test ({completed}/{total})",
+                "completed_units": completed, "total_units": total,
+                "progress_ratio": progress_start + (1 - progress_start) * completed / total,
+            })
+            return True
+
+        report = evaluate_scenarios(source, output_dir=output, device=device, progress_callback=on_progress)
+        rows = report["results"]
+        branches = sorted({row["branch"] for row in rows})
+        flat_metrics: Dict[str, Any] = {}
+        for row in rows:
+            flat_metrics[f"{row['branch']}_{row['scenario']}_macro_f1"] = row["macro_f1"]
+            flat_metrics[f"{row['branch']}_{row['scenario']}_accuracy"] = row["accuracy"]
+        acc_vals, f1_vals = [], []
+        for b in branches:
+            b_rows = [row for row in rows if row["branch"] == b]
+            mean_acc = round(sum(float(r["accuracy"]) for r in b_rows) / len(b_rows), 6)
+            mean_f1 = round(sum(float(r["macro_f1"]) for r in b_rows) / len(b_rows), 6)
+            worst_f1 = round(min(float(r["macro_f1"]) for r in b_rows), 6)
+            flat_metrics[f"test_accuracy_{b}"] = mean_acc
+            flat_metrics[f"macro_f1_{b}"] = mean_f1
+            flat_metrics[f"worst_macro_f1_{b}"] = worst_f1
+            acc_vals.append(mean_acc)
+            f1_vals.append(mean_f1)
+        if acc_vals:
+            flat_metrics["accuracy"] = max(acc_vals)
+        if f1_vals:
+            flat_metrics["macro_f1"] = max(f1_vals)
+        update_run(run_id, {
+            "branch": ", ".join(branches),
+            "metrics": flat_metrics,
+            "summary": {
+                "experiment": "three_scenarios", "branches": branches, "dataset_name": "TH1 · TH2 · TH5",
+                "scenario_dataset_ids": {key: value["dataset_id"] for key, value in report["scenario_datasets"].items()},
+                "target_run_id": target_run_id, "output_dir": stored_project_path(output), "evaluated_split": "test",
+            },
+        })
+        if target_run_id and target_run_id != run_id and get_run(target_run_id):
+            update_run(target_run_id, {"metrics": flat_metrics})
+        update_job(job_id, {"completed_units": len(rows), "total_units": len(rows), "progress_ratio": 1.0})
+
+    def _run_cnn_benchmark_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        from Cnn.scenario_benchmark import benchmark_scenario_run
+        from Web.backend.services.cnn_service import discover_cnn_runs, find_cnn_run_dir
+
+        selections = req.get("selections")
+        if not isinstance(selections, list) or not 1 <= len(selections) <= 3:
+            raise ValueError("Chọn từ một đến ba checkpoint để đo độ trễ.")
+        available = {r["run_id"] for r in discover_cnn_runs() if r["status"] == "succeeded"}
+        grouped, seen = {}, set()
+        for selection in selections:
+            if not isinstance(selection, dict):
+                raise ValueError("Checkpoint không hợp lệ.")
+            target, branch, seed = selection.get("run_id"), selection.get("branch"), selection.get("training_seed")
+            if target not in available or branch not in {"A", "B", "C"} or branch in seen or type(seed) is not int:
+                raise ValueError("Mỗi nhánh chỉ được chọn một checkpoint đã huấn luyện thành công.")
+            seen.add(branch)
+            grouped.setdefault(target, []).append((branch, seed))
+        offset, total = 0, len(selections) * 3
+        for target, selected in grouped.items():
+            directory = find_cnn_run_dir(target)
+            if directory is None:
+                raise FileNotFoundError("Không tìm thấy checkpoint để đo độ trễ.")
+
+            def progress(completed, _):
+                if self.is_cancel_requested(job_id):
+                    return False
+                update_job(job_id, {"current_step": f"Đo độ trễ CPU ({offset + completed}/{total})",
+                    "completed_units": offset + completed, "total_units": total,
+                    "progress_ratio": (offset + completed) / total})
+                return True
+
+            benchmark_scenario_run(directory, selected, benchmark_id=job_id,
+                warmup=req.get("warmup", 10), runs=req.get("num_runs", 50), progress_callback=progress)
+            offset += len(selected) * 3
+            for owner in (run_id, target) if get_run(target) else (run_id,):
+                for filename, mime in (("scenario_latency.json", "application/json"), ("scenario_latency.csv", "text/csv")):
+                    register_artifact(artifact_id=f"art_{uuid.uuid4().hex[:10]}", name=filename, kind="metrics",
+                        mime_type=mime, file_path=directory / filename, run_id=owner)
+        update_run(run_id, {"summary": {"selections": selections, "device": "cpu", "batch_size": 1}})
+
     def _run_cnn_evaluate_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
         from Cnn.evaluate import evaluate_run_directory
         from Web.backend.services.cnn_service import find_cnn_run_dir
@@ -871,6 +1058,25 @@ class JobManager:
             raise FileNotFoundError(f"Không tìm thấy thư mục lưu trữ cho lượt chạy '{target_run_id}'.")
 
         split = req.get("split", "test")
+        if (r_dir / "scenario_manifest.json").is_file():
+            if split != "test":
+                raise ValueError("Đánh giá ba kịch bản dùng các tập test đã lưu.")
+            try:
+                self._evaluate_cnn_scenarios(job_id, run_id, r_dir, r_dir, target_run_id=target_run_id)
+            finally:
+                self._register_cnn_scenario_artifacts(run_id, r_dir)
+                if target_run_id and target_run_id != run_id and get_run(target_run_id):
+                    for fname, kind, mime in (
+                        ("scenario_evaluation.csv", "data", "text/csv"),
+                        ("scenario_evaluation.json", "metrics", "application/json"),
+                    ):
+                        fpath = r_dir / fname
+                        if fpath.is_file():
+                            register_artifact(
+                                artifact_id=f"art_{target_run_id}_{fname.replace('.', '_')}",
+                                name=fname, kind=kind, mime_type=mime, file_path=fpath, run_id=target_run_id,
+                            )
+            return
         dataset_id = req.get("dataset_id")
         npz_path = req.get("data_path")
         if not npz_path and dataset_id:
@@ -924,11 +1130,51 @@ class JobManager:
                     run_id=run_id,
                 )
 
+        eval_results = res.get("results", {})
+        agg = res.get("aggregated", {})
+        flat_metrics: Dict[str, Any] = {}
+        acc_vals, f1_vals = [], []
+        if isinstance(agg, dict) and agg:
+            for b_name, b_agg in agg.items():
+                acc = (b_agg.get("overall_accuracy") or {}).get("mean")
+                mf1 = (b_agg.get("macro_f1") or {}).get("mean")
+                flat_metrics[f"test_accuracy_{b_name}"] = acc
+                flat_metrics[f"macro_f1_{b_name}"] = mf1
+                if isinstance(acc, (int, float)):
+                    acc_vals.append(float(acc))
+                if isinstance(mf1, (int, float)):
+                    f1_vals.append(float(mf1))
+        else:
+            for _, val_br in eval_results.items():
+                if not isinstance(val_br, dict):
+                    continue
+                b_name = val_br.get("branch")
+                acc = val_br.get("overall_accuracy")
+                mf1 = val_br.get("macro_f1")
+                if b_name:
+                    flat_metrics[f"test_accuracy_{b_name}"] = acc
+                    flat_metrics[f"macro_f1_{b_name}"] = mf1
+                if isinstance(acc, (int, float)):
+                    acc_vals.append(float(acc))
+                if isinstance(mf1, (int, float)):
+                    f1_vals.append(float(mf1))
+        if acc_vals:
+            flat_metrics["accuracy"] = max(acc_vals)
+        if f1_vals:
+            flat_metrics["macro_f1"] = max(f1_vals)
+
+        evaluated_branches = sorted({
+            val_br.get("branch")
+            for val_br in eval_results.values()
+            if isinstance(val_br, dict) and val_br.get("branch")
+        })
         update_run(
             run_id,
             {
-                "metrics": res.get("results", {}),
-                "summary": {"target_run_id": target_run_id, "split": split},
+                "dataset_id": dataset_id,
+                "branch": ", ".join(evaluated_branches) if evaluated_branches else req.get("branch"),
+                "metrics": flat_metrics,
+                "summary": {"target_run_id": target_run_id, "split": split, "branches": evaluated_branches},
                 "logs_text": f"Đánh giá thành công lượt chạy '{target_run_id}' trên tập {split}.",
             },
         )

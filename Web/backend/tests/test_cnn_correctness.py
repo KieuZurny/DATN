@@ -166,3 +166,61 @@ def test_training_job_does_not_ignore_unsupported_options(tmp_path, monkeypatch,
         assert next(iter(option)) in db.get_run(job["run_id"])["error_text"]
     finally:
         manager._executor.shutdown(wait=True)
+
+
+def test_custom_norm_epsilon_and_m4_window_roundtrip_in_web(tmp_path, monkeypatch):
+    from Web.backend.repositories import db
+    from Web.backend.services.dataset_service import generate_and_register_dataset
+    from Web.backend.workers.job_manager import JobManager
+
+    monkeypatch.setenv("OFDM_WEB_RUNS_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OFDM_CNN_RUNS_DIR", str(tmp_path / "cnn_runs"))
+    db.init_db()
+
+    cfg_m4 = OFDMConfig(num_payload_symbols=4, payload_window_length=256, norm_epsilon=1e-10)
+    bundle_m4 = generate_and_register_dataset(cfg_m4, "m4_eps_fixture", 10, "demo", None, None, "m4_eps")
+    bundle_m2 = generate_and_register_dataset(OFDMConfig(), "m2_fixture", 10, "demo", None, None, "m2_std")
+
+    manager = JobManager()
+    try:
+        train_job = manager.submit_job(
+            "cnn_train",
+            {"dataset_id": bundle_m4["dataset_id"], "branch": "C", "epochs": 1, "batch_size": 32},
+            sync=True,
+        )
+        assert train_job["status"] == "succeeded", db.get_run(train_job["run_id"])["error_text"]
+        train_run_id = train_job["run_id"]
+
+        eval_job = manager.submit_job(
+            "cnn_evaluate",
+            {"target_run_id": train_run_id, "run_id": train_run_id, "dataset_id": None, "split": "test"},
+            sync=True,
+        )
+        assert eval_job["status"] == "succeeded", db.get_run(eval_job["run_id"])["error_text"]
+        detail = service.get_cnn_run_detail(train_run_id)
+        assert detail["run_id"] == train_run_id
+        assert "C" in detail["branch_details"]
+
+        sim_res = service.run_receiver_comparison({
+            "source_mode": "simulate",
+            "mod_type": "16QAM",
+            "channel_type": "rayleigh",
+            "snr_db": 15.0,
+            "seed": 4321,
+            "run_id": train_run_id,
+            "branch": "C",
+        })
+        assert sim_res["frame_info"]["window_length"] == 256
+        assert sim_res["cnn_receiver"]["predicted_modulation"] in CLASSES
+
+        with pytest.raises(ValueError, match="cửa sổ"):
+            service.run_receiver_comparison({
+                "source_mode": "dataset",
+                "dataset_id": bundle_m2["dataset_id"],
+                "frame_id": 1,
+                "run_id": train_run_id,
+                "branch": "C",
+            })
+    finally:
+        manager._executor.shutdown(wait=True)
+

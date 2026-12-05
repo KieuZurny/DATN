@@ -4,10 +4,13 @@ import io
 from pathlib import Path
 import sqlite3
 
-from fastapi import UploadFile
+import pytest
+from fastapi import HTTPException, UploadFile
 from ofdm.config import OFDMConfig
 from Web.backend import paths
-from Web.backend.api.routes import upload_and_validate_dataset
+from Web.backend.api.routes import (
+    get_dataset_endpoint, get_dataset_frame_endpoint, list_datasets_endpoint, upload_and_validate_dataset,
+)
 from Web.backend.repositories import db
 from Web.backend.services import dataset_service
 
@@ -53,6 +56,47 @@ def test_registry_paths_are_portable_and_resolve_outside_project_cwd(tmp_path, m
     assert db.get_dataset_record("historical", database)["dataset_id"] == "canonical"
     assert db.get_artifact("art", database)["file_path"] == expected
     assert len(db.list_dataset_records(database)) == 1
+
+
+def test_research_dataset_uses_its_name_without_overwriting(tmp_path, monkeypatch):
+    monkeypatch.setenv("OFDM_WEB_RUNS_DIR", str(tmp_path / "runtime"))
+    monkeypatch.delenv("OFDM_DATA_DIR", raising=False)
+    db.init_db()
+    config = OFDMConfig(modulations=["QPSK"], channel_types=["awgn"])
+    args = (config, "TH1_test", 6, "custom", [10], None, "research_run")
+    record = dataset_service.generate_and_register_dataset(*args)
+    expected = tmp_path / "runtime/datasets/research/TH1_test/TH1_test.npz"
+    assert record["name"] == "TH1_test"
+    assert Path(record["npz_path"]) == expected
+    before = expected.read_bytes()
+    with pytest.raises(FileExistsError, match="TH1_test"):
+        dataset_service.generate_and_register_dataset(*args)
+    assert expected.read_bytes() == before
+
+
+def test_deleted_dataset_disappears_but_keeps_registry_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("OFDM_WEB_RUNS_DIR", str(tmp_path / "runtime"))
+    monkeypatch.delenv("OFDM_DATA_DIR", raising=False)
+    db.init_db()
+    config = OFDMConfig(modulations=["QPSK"], channel_types=["awgn"])
+    data = dataset_service.generate_and_register_dataset(config, "TH1_test", 6, "custom", [10], None, "research_run")
+    dataset_id = data["dataset_id"]
+    assert get_dataset_endpoint(dataset_id)["dataset_id"] == dataset_id
+    assert list_datasets_endpoint()["items"][0]["dataset_id"] == dataset_id
+
+    for filename in ("npz_path", "meta_path"):
+        path = Path(data[filename])
+        original = path.read_bytes()
+        path.unlink()
+        assert list_datasets_endpoint()["items"] == []
+        for request in (lambda: get_dataset_endpoint(dataset_id),
+                        lambda: get_dataset_frame_endpoint(dataset_id, 1)):
+            with pytest.raises(HTTPException) as error:
+                request()
+            assert error.value.status_code == 404
+        assert db.get_dataset_record(dataset_id)["run_id"] == "research_run"
+        path.write_bytes(original)
+        assert list_datasets_endpoint()["items"][0]["dataset_id"] == dataset_id
 
 
 def test_discovery_and_concurrent_import_preserve_dataset_identity(tmp_path, monkeypatch):

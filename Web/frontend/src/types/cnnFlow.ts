@@ -42,7 +42,13 @@ export interface BranchActivationTrace {
   num_parameters: number;
   is_smoke: boolean;
   recorded_epochs: number | null;
-  history: Array<{epoch: number; train_loss?: number; val_loss?: number; train_acc?: number; val_acc?: number}>;
+  best_epoch?: number | null;
+  checkpoint_metric?: string | null;
+  history: Array<{
+    epoch: number; train_loss?: number; val_loss?: number; train_acc?: number; val_acc?: number;
+    TH1_val_macro_f1?: number; TH2_val_macro_f1?: number; TH5_val_macro_f1?: number;
+    val_macro_f1_worst?: number;
+  }>;
   history_sampled: boolean;
   history_notice: string | null;
 }

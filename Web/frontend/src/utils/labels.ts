@@ -14,6 +14,7 @@ export const RUN_TYPE_LABELS: Record<string, string> = {
   dataset_validate: 'Kiểm tra tập dữ liệu',
   cnn_train: 'Huấn luyện nhận dạng CNN',
   cnn_evaluate: 'Đánh giá nhận dạng CNN',
+  cnn_benchmark: 'Đo độ trễ CNN',
 };
 
 export const STATUS_LABELS: Record<string, string> = {
@@ -68,6 +69,21 @@ export const CONFIG_PARAM_LABELS: Record<string, string> = {
   seed: 'Hạt giống ngẫu nhiên',
   split_ratios: 'Tỷ lệ chia tập dữ liệu',
   allow_isi: 'Cho phép nhiễu liên ký hiệu (ISI)',
+  branch: 'Nhánh huấn luyện CNN',
+  branches: 'Các nhánh huấn luyện CNN',
+  epochs: 'Số vòng lặp tối đa (Epochs)',
+  max_epochs: 'Số vòng lặp tối đa (Epochs)',
+  batch_size: 'Kích thước lô (Batch size)',
+  learning_rate: 'Tốc độ học (Learning rate)',
+  weight_decay: 'Hệ số suy giảm trọng số (Weight decay)',
+  patience: 'Ngưỡng kiên nhẫn dừng sớm (Patience)',
+  early_stopping_patience: 'Ngưỡng kiên nhẫn dừng sớm (Patience)',
+  dropout_rate: 'Tỷ lệ Dropout',
+  conv1_channels: 'Số kênh lọc Conv1',
+  conv2_channels: 'Số kênh lọc Conv2',
+  fc1_units: 'Số nơ-ron tầng ẩn FC1',
+  device: 'Thiết bị tính toán',
+  training_seeds: 'Danh sách Seed huấn luyện',
 };
 
 export const METRIC_LABELS: Record<string, string> = {
@@ -102,6 +118,14 @@ export const METRIC_LABELS: Record<string, string> = {
   skipped: 'Số bài bỏ qua',
   duration_sec: 'Thời gian chạy (giây)',
   all_passed: 'Kết quả chung',
+  accuracy: 'Accuracy cao nhất',
+  macro_f1: 'Macro-F1 cao nhất',
+  test_accuracy_A: 'Accuracy Nhánh A',
+  test_accuracy_B: 'Accuracy Nhánh B',
+  test_accuracy_C: 'Accuracy Nhánh C',
+  macro_f1_A: 'Macro-F1 Nhánh A',
+  macro_f1_B: 'Macro-F1 Nhánh B',
+  macro_f1_C: 'Macro-F1 Nhánh C',
 };
 
 export const ARTIFACT_KIND_LABELS: Record<string, string> = {
@@ -210,7 +234,7 @@ export function formatMetricValue(key: string, val: any): string {
     if (key.includes('ber')) {
       return val.toFixed(5);
     }
-    if (key.includes('evm')) {
+    if (key.includes('evm') || key.includes('accuracy')) {
       return `${(val * 100).toFixed(2)}%`;
     }
     if (Number.isInteger(val)) {

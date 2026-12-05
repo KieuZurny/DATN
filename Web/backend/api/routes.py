@@ -34,10 +34,8 @@ from Web.backend.paths import (
 )
 from Web.backend.repositories.db import (
     get_artifact,
-    get_dataset_record,
     get_job,
     get_run,
-    list_dataset_records,
     list_jobs,
     list_runs,
     list_saved_configs,
@@ -45,8 +43,11 @@ from Web.backend.repositories.db import (
 )
 from Web.backend.services.dataset_service import (
     discover_repo_datasets,
+    get_available_dataset_record,
+    list_available_dataset_records,
     estimate_dataset_spec,
     get_dataset_frame_view,
+    list_dataset_frames,
     validate_and_import_dataset_from_path,
 )
 from Web.backend.services.pytest_service import list_test_groups_metadata
@@ -255,7 +256,7 @@ def estimate_dataset_endpoint(req: DatasetEstimateRequest) -> Any:
 
 @router.get("/datasets")
 def list_datasets_endpoint() -> Dict[str, Any]:
-    """List all registered and discovered datasets."""
+    """List registered and discovered datasets that still have both files."""
     items = discover_repo_datasets()
     return {"items": items}
 
@@ -263,10 +264,37 @@ def list_datasets_endpoint() -> Dict[str, Any]:
 @router.get("/datasets/{dataset_id}")
 def get_dataset_endpoint(dataset_id: str) -> Dict[str, Any]:
     """Get details and quality report for a single dataset."""
-    ds = get_dataset_record(dataset_id)
+    ds = get_available_dataset_record(dataset_id)
     if not ds:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy dataset '{dataset_id}'.")
     return ds
+
+
+@router.get("/datasets/{dataset_id}/frames")
+def list_dataset_frames_endpoint(
+    dataset_id: str,
+    mod_type: Optional[str] = Query(default=None),
+    channel_type: Optional[str] = Query(default=None),
+    snr_db: Optional[float] = Query(default=None),
+    split: Optional[str] = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=2000),
+) -> Dict[str, Any]:
+    """List frame IDs in a dataset matching optional modulation, channel, SNR, and split filters."""
+    if not get_available_dataset_record(dataset_id):
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dataset '{dataset_id}'.")
+    try:
+        return list_dataset_frames(
+            dataset_id=dataset_id,
+            mod_type=mod_type,
+            channel_type=channel_type,
+            snr_db=snr_db,
+            split=split,
+            limit=limit,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dataset '{dataset_id}'.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/datasets/{dataset_id}/frames/{frame_id}")
@@ -274,6 +302,8 @@ def get_dataset_frame_endpoint(dataset_id: str, frame_id: int) -> Dict[str, Any]
     """Inspect a single frame `(dataset_id, frame_id)` from a dataset without transferring the whole dataset."""
     try:
         return get_dataset_frame_view(dataset_id, frame_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy dataset '{dataset_id}'.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -330,7 +360,7 @@ def upload_and_validate_dataset(
 @router.get("/cnn/readiness")
 def get_cnn_readiness_endpoint(dataset_id: Optional[str] = None) -> Dict[str, Any]:
     """Evaluate Phase-1 CNN readiness and return contracts status."""
-    datasets = list_dataset_records()
+    datasets = list_available_dataset_records()
     return build_cnn_readiness_status(datasets, selected_dataset_id=dataset_id)
 
 
@@ -401,9 +431,11 @@ def download_artifact_endpoint(artifact_id: str) -> FileResponse:
 def list_cnn_runs_endpoint() -> Dict[str, Any]:
     """List all available CNN training/evaluation runs from DB and filesystem."""
     from Web.backend.services.cnn_service import discover_cnn_runs
+    from Web.backend.services.cnn_records import refresh_best_cnn_runs
 
     runs = discover_cnn_runs()
-    return {"items": runs, "total": len(runs)}
+    records = refresh_best_cnn_runs(runs)
+    return {"items": runs, "total": len(runs), **records}
 
 
 @router.get("/cnn/runs/{run_id}")

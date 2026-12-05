@@ -318,12 +318,18 @@ def generate_and_register_dataset(
 
     dataset_id = f"ds_{uuid.uuid4().hex[:10]}"
     purpose = "demo" if snr_mode == "demo" else "research"
-    ds_dir = get_dataset_store_dir(purpose) / dataset_id
-    ds_dir.mkdir(parents=True, exist_ok=True)
-
-    safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in (dataset_name or "ofdm_dataset")).strip("_")
-    if not safe_stem:
-        safe_stem = "ofdm_dataset"
+    name = (dataset_name or "ofdm_dataset").strip() or "ofdm_dataset"
+    safe_stem = "".join(c if (c.isalnum() or c in " -_") else "_" for c in name).strip(" _") or "ofdm_dataset"
+    reserved = {"CON", "PRN", "AUX", "NUL"} | {f"{prefix}{i}" for prefix in ("COM", "LPT") for i in range(1, 10)}
+    if safe_stem.upper() in reserved:
+        raise ValueError(f"Tên '{safe_stem}' được Windows dành riêng. Hãy chọn tên khác.")
+    if purpose == "research":
+        name = safe_stem
+    ds_dir = get_dataset_store_dir(purpose) / (name if purpose == "research" else dataset_id)
+    try:
+        ds_dir.mkdir(exist_ok=False)
+    except FileExistsError as exc:
+        raise FileExistsError(f"Thư mục '{ds_dir.name}' đã tồn tại. Hãy chọn tên dataset khác.") from exc
 
     data_dict, full_meta = generate_dataset(
         config=config,
@@ -346,7 +352,7 @@ def generate_and_register_dataset(
 
     quality_payload = {
         "dataset_id": dataset_id,
-        "name": dataset_name,
+        "name": name,
         "fingerprint": fingerprint,
         "validated_at": utc_now_iso(),
         "validation": val_report,
@@ -385,7 +391,7 @@ def generate_and_register_dataset(
 
     ds_record = {
         "dataset_id": dataset_id,
-        "name": dataset_name or safe_stem,
+        "name": name,
         "run_id": run_id,
         "npz_path": stored_project_path(npz_path),
         "meta_path": stored_project_path(meta_path),
@@ -515,6 +521,23 @@ def _validate_and_import_dataset_from_path(
 _DISCOVERY_SIGNATURES: Dict[Path, tuple] = {}
 
 
+def _dataset_files_exist(item: Dict[str, Any]) -> bool:
+    try:
+        return Path(item["npz_path"]).is_file() and Path(item["meta_path"]).is_file()
+    except OSError:
+        return False
+
+
+def get_available_dataset_record(dataset_id: str) -> Optional[Dict[str, Any]]:
+    """Read an available dataset without removing registry entries used by history."""
+    item = get_dataset_record(dataset_id)
+    return item if item and _dataset_files_exist(item) else None
+
+
+def list_available_dataset_records() -> List[Dict[str, Any]]:
+    return [item for item in list_dataset_records() if _dataset_files_exist(item)]
+
+
 def discover_repo_datasets() -> List[Dict[str, Any]]:
     """Discover bundles once per file version without rewriting provenance."""
     registered = {resolve_project_path(item["npz_path"]): item for item in list_dataset_records()}
@@ -534,7 +557,94 @@ def discover_repo_datasets() -> List[Dict[str, Any]]:
             except (OSError, ValueError, KeyError):
                 # A malformed or half-written bundle must not hide valid datasets.
                 continue
-    return list_dataset_records()
+    return list_available_dataset_records()
+
+
+def list_dataset_frames(
+    dataset_id: str,
+    mod_type: Optional[str] = None,
+    channel_type: Optional[str] = None,
+    snr_db: Optional[float] = None,
+    split: Optional[str] = None,
+    limit: int = 500,
+) -> Dict[str, Any]:
+    """Filter frames in a registered dataset by modulation, channel, SNR, and split."""
+    ds_rec = get_dataset_record(dataset_id)
+    if not ds_rec:
+        raise ValueError(f"Không tìm thấy dataset với ID '{dataset_id}'.")
+
+    npz_path = resolve_project_path(ds_rec["npz_path"])
+    data_dict, meta = _FRAME_DATASET_CACHE.load(npz_path)
+
+    frame_ids = np.asarray(data_dict["frame_ids"])
+    labels = np.asarray(data_dict["labels"])
+    snrs = np.asarray(data_dict["snrs"], dtype=np.float64)
+    splits = np.asarray(data_dict["splits"])
+    mods = list(meta.get("modulations", ["QPSK", "16QAM", "64QAM"]))
+    frame_records = meta.get("frame_records", [])
+    rec_by_fid = {
+        int(r["frame_id"]): r
+        for r in frame_records
+        if isinstance(r, dict) and "frame_id" in r
+    }
+
+    split_map = {0: "train", 1: "val", 2: "test"}
+    split_reverse = {"train": 0, "val": 1, "validation": 1, "test": 2}
+
+    mod_filter = mod_type.strip().upper() if mod_type and mod_type.strip() else None
+    ch_filter = channel_type.strip().lower() if channel_type and channel_type.strip() else None
+    split_filter: Optional[int] = None
+    if split and split.strip():
+        s_key = split.strip().lower()
+        if s_key not in split_reverse:
+            raise ValueError(f"Tập chia '{split}' không hợp lệ (chọn train, val, hoặc test).")
+        split_filter = split_reverse[s_key]
+
+    bounded_limit = max(1, min(int(limit), 2000))
+    items: List[Dict[str, Any]] = []
+    total_matching = 0
+
+    for idx in range(len(frame_ids)):
+        fid = int(frame_ids[idx])
+        lbl = int(labels[idx])
+        s_val = int(splits[idx])
+        snr_val = float(snrs[idx])
+        rec = rec_by_fid.get(fid) if rec_by_fid else (frame_records[idx] if idx < len(frame_records) else {})
+        if rec is None:
+            rec = frame_records[idx] if idx < len(frame_records) else {}
+
+        m_name = str(rec.get("mod_type") or (mods[lbl] if 0 <= lbl < len(mods) else str(lbl)))
+        c_name = str(rec.get("channel_type", "unknown"))
+
+        if mod_filter is not None and m_name.upper() != mod_filter:
+            continue
+        if ch_filter is not None and c_name.lower() != ch_filter:
+            continue
+        if snr_db is not None and not math.isclose(snr_val, float(snr_db), abs_tol=1e-5):
+            continue
+        if split_filter is not None and s_val != split_filter:
+            continue
+
+        total_matching += 1
+        if len(items) < bounded_limit:
+            items.append({
+                "frame_id": fid,
+                "sample_index": idx,
+                "mod_type": m_name,
+                "mod_label": lbl,
+                "channel_type": c_name,
+                "snr_nominal_db": snr_val,
+                "split": s_val,
+                "split_name": split_map.get(s_val, str(s_val)),
+                "ber_C": rec.get("ber_C"),
+            })
+
+    return sanitize_json_value({
+        "dataset_id": dataset_id,
+        "total_matching": total_matching,
+        "returned_count": len(items),
+        "items": items,
+    })
 
 
 def get_dataset_frame_view(dataset_id: str, frame_id: int) -> Dict[str, Any]:

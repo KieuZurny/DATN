@@ -198,6 +198,60 @@ def test_empty_epoch_does_not_report_perfect_validation_loss():
         evaluate_split(model, [], nn.CrossEntropyLoss(), torch.device("cpu"))
 
 
+def test_interleaving_and_checkpoint_worst_macro_f1(tmp_path, monkeypatch):
+    import Cnn.train as training
+
+    cfg, names, first_train, first_val, initial = _small_training_case()
+    cfg.batch_size = 3
+    cfg.max_epochs = 5
+    cfg.patience = 2
+    cfg.min_delta = 1e-3
+    scenario_splits = {"TH1": (first_train, first_val)}
+    for name, length, count in (("TH2", 24, 9), ("TH5", 32, 5)):
+        def dataset(size, start):
+            return OFDMDataset(np.zeros((size, 2, length), dtype=np.float32), np.arange(size) % 3,
+                               np.arange(start, start + size), np.zeros(size), ["awgn"] * size, "A", names)
+        scenario_splits[name] = (dataset(count, 0), dataset(3, 100))
+
+    # Epoch 1: worst=0.55; Epoch 2: worst=0.70; Epoch 3: worst=0.70 (tie-break mean +0.01 > min_delta);
+    # Epoch 4: tiny +1e-5 jitter (< min_delta, saves best.pt but counts toward patience);
+    # Epoch 5: drops to worst=0.69 -> early stopping triggers after epoch 5 (patience=2).
+    scores = iter([
+        0.9, 0.88, 0.55,
+        0.85, 0.84, 0.70,
+        0.87, 0.85, 0.70,
+        0.87003, 0.85, 0.70001,
+        0.86, 0.84, 0.69,
+    ])
+    optimizer_seen = []
+
+    def controlled_train(model, batches, criterion, optimizer, device):
+        materialized = list(batches)
+        assert [batch["x"].shape[-1] for batch in materialized] == [16, 24, 32] * 3
+        # Non-divisible smaller dataset TH5 (5 samples, bs=3) still yields uniform batch_size=3
+        assert [batch["x"].shape[0] for batch in materialized] == [3] * 9
+        optimizer_seen.append(optimizer)
+        with torch.no_grad():
+            model.conv1.weight.fill_(len(optimizer_seen))
+        return 0.5, 0.5
+
+    monkeypatch.setattr(training, "train_one_epoch", controlled_train)
+    monkeypatch.setattr(training, "_validation_metrics",
+                        lambda *args: {"loss": 0.5, "accuracy": 0.5, "macro_f1": next(scores)})
+    result = train_single_branch(
+        "A", 2026, cfg, first_train, first_val, names, initial, tmp_path, torch.device("cpu"),
+        {"scenario_datasets": {}}, scenario_splits=scenario_splits,
+    )
+    checkpoint = torch.load(result["checkpoint_path"], weights_only=True)
+    assert len(optimizer_seen) == 5 and all(item is optimizer_seen[0] for item in optimizer_seen)
+    assert result["total_epochs"] == 5
+    assert checkpoint["best_epoch"] == 4
+    assert checkpoint["best_val_macro_f1_worst"] == pytest.approx(0.70001)
+    assert checkpoint["native_batches_per_scenario"] == {"TH1": 2, "TH2": 3, "TH5": 2}
+    assert checkpoint["train_batches_per_scenario"] == {"TH1": 3, "TH2": 3, "TH5": 3}
+    assert torch.all(checkpoint["state_dict"]["conv1.weight"] == 4)
+
+
 def test_pipeline_does_not_overwrite_existing_results(tmp_path):
     from Cnn.train import train_pipeline
     marker = tmp_path / "effective_config.json"

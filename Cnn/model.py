@@ -391,3 +391,157 @@ def benchmark_latency(
     finally:
         model.to(original_device)
         model.train(was_training)
+
+
+def benchmark_branch_pipeline_latency(
+    model: nn.Module,
+    branch: str,
+    ofdm_config: Optional[Any] = None,
+    device: Union[str, torch.device] = "cpu",
+    num_warmup: int = 10,
+    num_runs: int = 50,
+) -> Dict[str, Any]:
+    """Benchmark both CNN-only latency and end-to-end branch latency from an aligned Rx frame.
+
+    Branch scope (matching Thesis Chapter 2, Table 2.14):
+    - Branch A: Disassemble/discard CP -> RMS normalize -> tensor -> CNN -> argmax.
+    - Branch B: Disassemble/discard CP -> orthonormal FFT -> RMS normalize -> tensor -> CNN -> argmax.
+    - Branch C: Disassemble/discard CP -> FFT (preamble + payload) -> LS channel estimation
+                -> regularized ZF equalization -> RMS normalize -> tensor -> CNN -> argmax.
+    """
+    from ofdm.channel import apply_channel
+    from ofdm.config import OFDMConfig
+    from ofdm.dataset import normalize_window_rms
+    from ofdm.receiver import disassemble_frame, ofdm_demodulate, process_rx_frame
+    from ofdm.transmitter import generate_preamble, generate_tx_frame
+
+    if branch not in {"A", "B", "C"}:
+        raise ValueError(f"branch must be 'A', 'B', or 'C', got {branch}")
+    if isinstance(num_runs, bool) or not isinstance(num_runs, int) or num_runs <= 0:
+        raise ValueError("num_runs must be a positive integer")
+    if isinstance(num_warmup, bool) or not isinstance(num_warmup, int) or num_warmup < 0:
+        raise ValueError("num_warmup must be a non-negative integer")
+
+    cfg = ofdm_config if isinstance(ofdm_config, OFDMConfig) else OFDMConfig()
+    L = cfg.payload_window_length
+
+    # 1. Measure CNN-only forward pass first
+    cnn_stats = benchmark_latency(
+        model=model,
+        input_shape=(2, L),
+        batch_size=1,
+        device=device,
+        num_warmup=num_warmup,
+        num_runs=num_runs,
+    )
+
+    # 2. Prepare one deterministic aligned received frame outside timed loop
+    rng = np.random.default_rng(cfg.seed)
+    known_preamble = generate_preamble(cfg.nfft, seed=cfg.preamble_seed)
+    mod_name = cfg.modulations[0]
+    ch_name = "rayleigh" if "rayleigh" in cfg.channel_types else cfg.channel_types[0]
+    tx_sig, _, _, _ = generate_tx_frame(
+        mod_type=mod_name,
+        nfft=cfg.nfft,
+        cp_length=cfg.cp_length,
+        num_payload_symbols=cfg.num_payload_symbols,
+        rng=rng,
+        preamble_seed=cfg.preamble_seed,
+        norm=cfg.fft_norm,
+    )
+    rx_sig, _, _ = apply_channel(
+        tx_signal=tx_sig,
+        channel_type=ch_name,
+        snr_db=10.0,
+        num_taps=cfg.num_taps,
+        pdp=cfg.pdp,
+        chan_rng=rng,
+        noise_rng=rng,
+    )
+
+    dev = torch.device(device)
+    parameter = next(model.parameters())
+    original_device, was_training = parameter.device, model.training
+    param_dtype = parameter.dtype
+    is_cuda = dev.type == "cuda"
+
+    def _run_once() -> int:
+        if branch == "A":
+            _, payload_time = disassemble_frame(
+                rx_sig, nfft=cfg.nfft, cp_length=cfg.cp_length, num_payload_symbols=cfg.num_payload_symbols
+            )
+            raw_vec = payload_time.reshape(-1)
+        elif branch == "B":
+            _, payload_time = disassemble_frame(
+                rx_sig, nfft=cfg.nfft, cp_length=cfg.cp_length, num_payload_symbols=cfg.num_payload_symbols
+            )
+            raw_vec = ofdm_demodulate(payload_time, norm=cfg.fft_norm).reshape(-1)
+        else:
+            _, _, raw_vec, _ = process_rx_frame(
+                rx_signal=rx_sig,
+                known_preamble_freq=known_preamble,
+                nfft=cfg.nfft,
+                cp_length=cfg.cp_length,
+                num_payload_symbols=cfg.num_payload_symbols,
+                zf_epsilon=cfg.zf_epsilon,
+                norm=cfg.fft_norm,
+            )
+        iq_2d, _ = normalize_window_rms(raw_vec, norm_epsilon=cfg.norm_epsilon)
+        t_x = torch.from_numpy(iq_2d).unsqueeze(0).to(device=dev, dtype=param_dtype)
+        logits = model(t_x)
+        return int(torch.argmax(logits, dim=-1).item())
+
+    steps_map = {
+        "A": "CP removal + RMS norm + CNN forward + argmax",
+        "B": "CP removal + FFT + RMS norm + CNN forward + argmax",
+        "C": "CP removal + FFT + LS estimation + regularized ZF + RMS norm + CNN forward + argmax",
+    }
+
+    try:
+        model.to(dev)
+        model.eval()
+        with torch.inference_mode():
+            for _ in range(num_warmup):
+                _run_once()
+            if is_cuda:
+                torch.cuda.synchronize(dev)
+
+            pipe_ms: List[float] = []
+            for _ in range(num_runs):
+                if is_cuda:
+                    torch.cuda.synchronize(dev)
+                t0 = time.perf_counter()
+                _run_once()
+                if is_cuda:
+                    torch.cuda.synchronize(dev)
+                pipe_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        arr = np.asarray(pipe_ms, dtype=float)
+        pipe_mean = float(np.mean(arr))
+        cnn_mean = float(cnn_stats["latency_mean_ms"])
+        return {
+            "branch": branch,
+            "device": str(dev),
+            "window_length": L,
+            "num_params": int(cnn_stats["num_params"]),
+            "num_runs": num_runs,
+            "steps_included": steps_map[branch],
+            "cnn_forward": {
+                "mean_ms": cnn_mean,
+                "std_ms": float(cnn_stats["latency_std_ms"]),
+                "p50_ms": float(cnn_stats["latency_p50_ms"]),
+                "p95_ms": float(cnn_stats["latency_p95_ms"]),
+                "p99_ms": float(cnn_stats["latency_p99_ms"]),
+            },
+            "branch_pipeline": {
+                "mean_ms": pipe_mean,
+                "std_ms": float(np.std(arr)),
+                "p50_ms": float(np.percentile(arr, 50)),
+                "p95_ms": float(np.percentile(arr, 95)),
+                "p99_ms": float(np.percentile(arr, 99)),
+            },
+            "dsp_overhead_mean_ms": max(0.0, pipe_mean - cnn_mean),
+        }
+    finally:
+        model.to(original_device)
+        model.train(was_training)

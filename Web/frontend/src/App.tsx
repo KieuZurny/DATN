@@ -9,7 +9,7 @@
  * 6. Lịch sử & so sánh
  */
 
-import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from './api/client';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlossaryDrawer } from './components/GlossaryDrawer';
@@ -83,6 +83,7 @@ export const App: React.FC = () => {
   const [activeConfig, setActiveConfig] = useState<OFDMConfigData>(DEFAULT_CONFIG);
   const [activeDerived, setActiveDerived] = useState<DerivedParameters>(DEFAULT_DERIVED);
   const [datasets, setDatasets] = useState<DatasetRecord[]>([]);
+  const datasetRequest = useRef(0);
 
   // Latest runs per category for immediate inspection
   const [latestSingleFrameRun, setLatestSingleFrameRun] = useState<RunRecord | null>(null);
@@ -96,14 +97,19 @@ export const App: React.FC = () => {
   const [glossaryOpen, setGlossaryOpen] = useState<boolean>(false);
   const [glossaryActiveId, setGlossaryActiveId] = useState<string | null>(null);
 
+  const refreshDatasets = useCallback(async () => {
+    const request = ++datasetRequest.current;
+    const items = await apiClient.listDatasets();
+    if (request === datasetRequest.current) setDatasets(items);
+  }, []);
+
   const refreshCapabilitiesAndDatasets = useCallback(async () => {
     try {
-      const [cap, dsList] = await Promise.all([
+      const [cap] = await Promise.all([
         apiClient.getCapabilities(),
-        apiClient.listDatasets(),
+        refreshDatasets(),
       ]);
       setCapabilities(cap);
-      setDatasets(dsList);
       return cap;
     } catch (err: any) {
       setBannerError(
@@ -111,7 +117,17 @@ export const App: React.FC = () => {
       );
       return null;
     }
-  }, []);
+  }, [refreshDatasets]);
+
+  useEffect(() => {
+    if (activeNav !== 'dataset' && activeNav !== 'cnn') return;
+    const refresh = () => {
+      void refreshDatasets().catch((error: Error) => setBannerError(error.message));
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [activeNav, refreshDatasets]);
 
   useEffect(() => {
     let cancelled = false;
@@ -357,6 +373,9 @@ export const App: React.FC = () => {
             <CnnPage
               datasets={datasets}
               initialReadiness={capabilities?.cnn_readiness || null}
+              activeConfig={activeConfig}
+              onDatasetsChanged={async () => { await refreshCapabilitiesAndDatasets(); }}
+              onRunCompleted={handleRunCompleted}
             />
           </ErrorBoundary>
         )}

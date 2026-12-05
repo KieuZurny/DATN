@@ -395,6 +395,25 @@ export interface DatasetRecord {
   artifacts?: ArtifactRecord[];
 }
 
+export interface DatasetFrameListItem {
+  frame_id: number;
+  sample_index: number;
+  mod_type: string;
+  mod_label: number;
+  channel_type: string;
+  snr_nominal_db: number;
+  split: number;
+  split_name: string;
+  ber_C: number | null;
+}
+
+export interface DatasetFrameListResponse {
+  dataset_id: string;
+  total_matching: number;
+  returned_count: number;
+  items: DatasetFrameListItem[];
+}
+
 export interface DatasetFrameView {
   web_frame_key: string;
   dataset_id: string;
@@ -507,6 +526,28 @@ export interface RunComparisonResponse {
   metric_separation_note: string;
 }
 
+export interface CNNBestRun {
+  run_id: string;
+  branch: 'A' | 'B' | 'C';
+  training_seed: number;
+  best_epoch: number | null;
+  checkpoint_path: string;
+  scenario_dataset_ids: Record<'TH1' | 'TH2' | 'TH5', string | null>;
+  dataset_names: Record<'TH1' | 'TH2' | 'TH5', string>;
+  dataset_fingerprints: Record<string, { npz_sha256: string; json_sha256: string }>;
+  validation_by_scenario: Record<'TH1' | 'TH2' | 'TH5', { macro_f1: number; accuracy: number }>;
+  worst_macro_f1: number;
+  mean_macro_f1: number;
+  mean_accuracy: number;
+}
+
+export interface CNNRunList {
+  items: CNNRunSummary[];
+  total: number;
+  best_runs: CNNBestRun[];
+  best_runs_by_dataset: CNNBestRun[];
+}
+
 export interface CNNRunSummary {
   run_id: string;
   folder_name?: string;
@@ -520,6 +561,39 @@ export interface CNNRunSummary {
   metrics: Record<string, any>;
   source: string;
   path?: string;
+  scenario_dataset_ids?: Record<'TH1' | 'TH2' | 'TH5', string | null> | null;
+  validation_records?: CNNBestRun[];
+}
+
+export interface PerClassMetric {
+  precision: number;
+  recall: number;
+  f1: number;
+  support: number;
+}
+
+export interface CNNBranchLatency {
+  branch: string;
+  device: string;
+  window_length: number;
+  num_params: number;
+  num_runs: number;
+  steps_included: string;
+  cnn_forward: {
+    mean_ms: number;
+    std_ms: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+  };
+  branch_pipeline: {
+    mean_ms: number;
+    std_ms: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+  };
+  dsp_overhead_mean_ms: number;
 }
 
 export interface CNNBranchDetail {
@@ -533,10 +607,16 @@ export interface CNNBranchDetail {
     val_acc: number;
     lr: number;
     time_sec: number;
+    val_macro_f1_worst?: number;
+    val_macro_f1_mean?: number;
+    TH1_val_macro_f1?: number;
+    TH2_val_macro_f1?: number;
+    TH5_val_macro_f1?: number;
   }>;
   best_epoch: number | null;
   best_val_loss: number | null;
   best_val_acc: number | null;
+  best_validation_by_scenario?: Record<string, { loss: number; accuracy: number; macro_f1: number }> | null;
   metrics: {
     total_samples?: number;
     overall_accuracy?: number;
@@ -544,9 +624,15 @@ export interface CNNBranchDetail {
     per_snr?: Record<string, { accuracy: number | null; count: number }>;
     per_channel?: Record<string, { accuracy: number | null; count: number }>;
     per_snr_channel?: Record<string, Record<string, { accuracy: number | null; count: number }>>;
+    per_class?: Record<string, PerClassMetric>;
+    per_class_by_channel?: Record<string, Record<string, PerClassMetric>>;
   };
   confusion_matrix_raw: number[][];
-  confusion_matrix_norm: number[][];
+  confusion_matrix_norm: Array<Array<number | null>>;
+  confusion_matrices_by_channel?: Record<
+    string,
+    { raw: number[][]; norm: Array<Array<number | null>> }
+  >;
   has_checkpoint: boolean;
   checkpoint_size_bytes: number;
 }
@@ -562,6 +648,19 @@ export interface CNNRunDetail {
   split_evaluated: string;
   class_names: string[];
   branch_details: Record<string, CNNBranchDetail>;
+  scenario_evaluation?: {
+    scenario_datasets: Record<string, { dataset_id: string | null; name: string; window_length: number }>;
+    results: CNNScenarioResult[];
+  } | null;
+  scenario_latency?: {
+    protocol: { benchmark_id: string; device: string; batch_size: number; warmup: number; num_runs: number;
+      platform: string; processor: string; torch_threads: number; scope: string };
+    results: Array<{ scenario: 'TH1' | 'TH2' | 'TH5'; branch: 'A' | 'B' | 'C'; seed: number;
+      latency: CNNBranchLatency; traditional: { mean_ms: number; std_ms: number; p50_ms: number; p95_ms: number;
+        steps_included: string; assumed_modulation: string } }>;
+  } | null;
+  seed_aggregate?: Record<string, any> | null;
+  latency_benchmark?: Record<string, CNNBranchLatency> | null;
   comparative_curves: {
     snr_curves_overall: Record<string, Record<string, number | null>>;
     snr_curves_awgn: Record<string, Record<string, number | null>>;
@@ -573,6 +672,22 @@ export interface CNNRunDetail {
     relative_path: string;
     size_bytes: number;
   }>;
+}
+
+export interface CNNScenarioResult {
+  scenario: 'TH1' | 'TH2' | 'TH5';
+  branch: 'A' | 'B' | 'C';
+  seed: number;
+  dataset_name: string;
+  accuracy: number;
+  macro_f1: number;
+  samples: number;
+  class_names: string[];
+  confusion_matrix: number[][];
+  confusion_matrices_by_channel?: Record<string, number[][]>;
+  confusion_matrices_by_snr?: Record<string, { raw: number[][]; by_channel: Record<string, number[][]> }>;
+  per_snr: Record<string, { accuracy: number | null; count: number }>;
+  per_snr_channel: Record<string, Record<string, { accuracy: number | null; count: number }>>;
 }
 
 export interface CNNReceiverCompareRequest {
@@ -587,6 +702,7 @@ export interface CNNReceiverCompareRequest {
   run_id?: string | null;
   branch?: string;
   assumed_mod?: string | null;
+  selected_only?: boolean;
 }
 
 export interface CNNReceiverCompareResponse {
@@ -597,6 +713,7 @@ export interface CNNReceiverCompareResponse {
     snr_db: number;
     seed: number | null;
     source_mode: string;
+    window_length?: number;
   };
   traditional_receiver: {
     assumed_modulation: string;

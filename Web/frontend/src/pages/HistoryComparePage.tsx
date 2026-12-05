@@ -203,6 +203,9 @@ export const HistoryComparePage: React.FC<HistoryComparePageProps> = ({
               <option value="snr_sweep">Quét SNR</option>
               <option value="test_suite">Kiểm thử tự động</option>
               <option value="dataset_generate">Tạo dữ liệu</option>
+              <option value="cnn_train">Huấn luyện nhận dạng CNN</option>
+              <option value="cnn_evaluate">Đánh giá nhận dạng CNN</option>
+              <option value="cnn_benchmark">Đo độ trễ CNN</option>
             </select>
           </div>
 
@@ -399,28 +402,32 @@ export const HistoryComparePage: React.FC<HistoryComparePageProps> = ({
                     <thead>
                       <tr>
                         <th>Tiêu đề lần chạy</th>
-                        <th>Nhánh</th>
-                        <th>Độ chính xác (Accuracy)</th>
-                        <th>Macro-F1</th>
+                        <th>Nhánh A (Acc / F1)</th>
+                        <th>Nhánh B (Acc / F1)</th>
+                        <th>Nhánh C (Acc / F1)</th>
+                        <th>Tốt nhất</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {(comparisonData.cnn_classification_metrics || []).map((cm) => (
-                        <tr key={cm.run_id}>
-                          <td style={{ fontWeight: 600 }}>{cm.title || cm.run_id}</td>
-                          <td>{cm.branch || '—'}</td>
-                          <td className="mono">
-                            {cm.accuracy !== null && cm.accuracy !== undefined
-                              ? `${(Number(cm.accuracy) * 100).toFixed(2)}%`
-                              : '—'}
-                          </td>
-                          <td className="mono">
-                            {cm.macro_f1 !== null && cm.macro_f1 !== undefined
-                              ? Number(cm.macro_f1).toFixed(4)
-                              : '—'}
-                          </td>
-                        </tr>
-                      ))}
+                      {(comparisonData.cnn_classification_metrics || []).map((cm) => {
+                        const fmtPair = (acc: any, f1: any) => {
+                          if (acc === null || acc === undefined) return '—';
+                          const accStr = `${(Number(acc) * 100).toFixed(1)}%`;
+                          const f1Str = f1 !== null && f1 !== undefined ? ` / ${Number(f1).toFixed(3)}` : '';
+                          return `${accStr}${f1Str}`;
+                        };
+                        return (
+                          <tr key={cm.run_id}>
+                            <td style={{ fontWeight: 600 }}>{cm.title || cm.run_id}</td>
+                            <td className="mono">{fmtPair(cm.acc_A, cm.f1_A)}</td>
+                            <td className="mono">{fmtPair(cm.acc_B, cm.f1_B)}</td>
+                            <td className="mono">{fmtPair(cm.acc_C, cm.f1_C)}</td>
+                            <td className="mono" style={{ fontWeight: 700 }}>
+                              {fmtPair(cm.accuracy, cm.macro_f1)}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

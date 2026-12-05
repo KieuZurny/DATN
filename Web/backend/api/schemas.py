@@ -57,6 +57,7 @@ class CNNReceiverCompareRequest(BaseModel):
     branch: Optional[str] = "C"
     training_seed: Optional[int] = Field(default=None, ge=0, lt=2**32)
     assumed_mod: Optional[str] = None
+    selected_only: bool = False
 
 
 class CNNActivationTraceRequest(BaseModel):

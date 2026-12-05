@@ -15,7 +15,7 @@ from Cnn.evaluate import load_model_checkpoint
 from Cnn.config import TrainConfig
 from ofdm.config import OFDMConfig
 from ofdm.dataset import simulate_single_frame
-from ofdm.project_paths import stored_project_path
+from ofdm.project_paths import resolve_project_path, stored_project_path
 from Web.backend.repositories.db import get_dataset_record
 from Web.backend.services.cnn_service import find_best_checkpoint_for_branch
 from Web.backend.services.dataset_service import _FRAME_DATASET_CACHE
@@ -49,7 +49,9 @@ def _trace_model(model, checkpoint_data: dict, sample: np.ndarray) -> dict:
     classes = checkpoint_data.get("class_mapping")
     if not isinstance(classes, list) or not classes or len(set(classes)) != len(classes):
         raise ValueError("Checkpoint thiếu mapping lớp hợp lệ.")
-    if checkpoint_data.get("L") != sample.shape[-1]:
+    sources = checkpoint_data.get("scenario_datasets")
+    lengths = {source["window_length"] for source in sources.values()} if sources else {checkpoint_data.get("L")}
+    if sample.shape[-1] not in lengths:
         raise ValueError("Chiều dài cửa sổ không khớp checkpoint.")
     tensor = torch.from_numpy(np.array(sample, dtype=np.float32, copy=True)).unsqueeze(0)
     captured = {"input": tensor}
@@ -122,7 +124,10 @@ def _training_history(path: Path) -> tuple[list, bool, str | None]:
         for row in history:
             if not isinstance(row, dict):
                 continue
-            cleaned = {key: row[key] for key in ("epoch", "train_loss", "val_loss", "train_acc", "val_acc")
+            cleaned = {key: row[key] for key in (
+                           "epoch", "train_loss", "val_loss", "train_acc", "val_acc",
+                           "TH1_val_macro_f1", "TH2_val_macro_f1", "TH5_val_macro_f1", "val_macro_f1_worst",
+                       )
                        if isinstance(row.get(key), (int, float)) and not isinstance(row[key], bool) and math.isfinite(row[key])}
             if "epoch" in cleaned:
                 safe.append(cleaned)
@@ -137,7 +142,7 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
         record = get_dataset_record(params.get("dataset_id"))
         if not record:
             raise ValueError("Hãy chọn bộ dữ liệu hợp lệ.")
-        arrays, metadata = _FRAME_DATASET_CACHE.load(Path(record["npz_path"]))
+        arrays, metadata = _FRAME_DATASET_CACHE.load(resolve_project_path(record["npz_path"]))
         indices = np.flatnonzero(arrays["frame_ids"] == params["frame_id"])
         if not len(indices):
             raise ValueError(f"Dataset không có frame_id={params['frame_id']}.")
@@ -152,7 +157,40 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
         }
         epsilon = metadata["config"]["norm_epsilon"]
     else:
-        config = OFDMConfig(seed=params["seed"])
+        record = get_dataset_record(params.get("dataset_id")) if params.get("dataset_id") else None
+        if params.get("dataset_id") and not record:
+            raise ValueError("Hãy chọn bộ dữ liệu hợp lệ để lấy cấu hình OFDM.")
+        dataset_name = None
+        if record:
+            npz_p = resolve_project_path(record["npz_path"])
+            meta_p = npz_p.with_name(f"{npz_p.stem}_meta.json")
+            metadata = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+            meta_cfg = metadata.get("config") or record.get("config")
+            if not meta_cfg:
+                raise ValueError("Dataset thiếu cấu hình OFDM để mô phỏng.")
+            config = OFDMConfig.from_dict({**meta_cfg, "seed": params["seed"]}, strict=False)
+            channels = metadata.get("effective_channel_types") or config.channel_types
+            if params["channel_type"] not in channels:
+                raise ValueError(f"Kịch bản đã chọn dùng kênh: {', '.join(channels)}.")
+            dataset_name = f"Khung mô phỏng ({record['name']})"
+        else:
+            config = OFDMConfig(seed=params["seed"])
+            if params.get("run_id"):
+                from Web.backend.services.cnn_service import find_cnn_run_dir
+                r_dir = find_cnn_run_dir(params["run_id"])
+                manifest_p = r_dir / "scenario_manifest.json" if r_dir else None
+                if manifest_p and manifest_p.is_file():
+                    scen_sources = json.loads(manifest_p.read_text(encoding="utf-8")).get("scenario_datasets", {})
+                    allowed = {
+                        src.get("window_length")
+                        for src in scen_sources.values()
+                        if isinstance(src, dict)
+                    }
+                    if allowed and config.payload_window_length not in allowed:
+                        first_src = scen_sources.get("TH1") or next(iter(scen_sources.values()), None)
+                        if isinstance(first_src, dict) and first_src.get("config"):
+                            config = OFDMConfig.from_dict({**first_src["config"], "seed": params["seed"]}, strict=False)
+                            dataset_name = f"Khung mô phỏng ({first_src.get('name', 'TH1')})"
         streams = np.random.SeedSequence(config.seed).spawn(4)
         simulation = simulate_single_frame(
             mod_type=params["mod_type"], channel_type=params["channel_type"], snr_db=params["snr_db"],
@@ -160,9 +198,17 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
             chan_rng=np.random.default_rng(streams[1]), noise_rng=np.random.default_rng(streams[2]),
         )
         inputs = {branch: simulation[branch] for branch in ("A", "B", "C")}
-        frame_info = {"source_mode": "simulate", "frame_id": params["frame_id"],
-                      "true_modulation": params["mod_type"], "snr_db": params["snr_db"],
-                      "channel_type": params["channel_type"], "seed": config.seed, "split": None}
+        frame_info = {
+            "source_mode": "simulate",
+            "dataset_id": record["dataset_id"] if record else None,
+            "dataset_name": dataset_name,
+            "frame_id": params["frame_id"],
+            "true_modulation": params["mod_type"],
+            "snr_db": params["snr_db"],
+            "channel_type": params["channel_type"],
+            "seed": config.seed,
+            "split": None,
+        }
         epsilon = config.norm_epsilon
     input_views = {}
     for branch, sample in inputs.items():
@@ -203,6 +249,8 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
             trace = _trace_model(model, checkpoint, inputs[branch])
             trace.update({"branch": branch, "training_seed": int(path.parent.name[5:]),
                           "checkpoint": stored_project_path(path),
+                          "best_epoch": checkpoint.get("best_epoch"),
+                          "checkpoint_metric": checkpoint.get("checkpoint_metric"),
                           "is_correct": trace["predicted_class"] == frame_info["true_modulation"]})
             # History is recorded training evidence, never generated for this viewer.
             history, history_sampled, history_notice = _training_history(path.parent / "history.json")

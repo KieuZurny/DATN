@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -104,6 +105,7 @@ def discover_cnn_runs() -> List[Dict[str, Any]]:
             "dataset_name": dataset["name"] if dataset else run.get("summary", {}).get("dataset_name", "Chưa xác định dataset"),
             "dataset_id": run.get("dataset_id"),
             "metrics": run.get("metrics", {}),
+            "scenario_dataset_ids": run.get("summary", {}).get("scenario_dataset_ids"),
             "source": "database",
         }
     seen_folders = set()
@@ -142,6 +144,10 @@ def discover_cnn_runs() -> List[Dict[str, Any]]:
                             metrics[f"acc_{branch}"] = row.get("accuracy", "N/A")
                             metrics[f"f1_{branch}"] = row.get("macro_f1", "N/A")
             dataset_id, dataset_name = _run_dataset_identity(folder)
+            scenario_sources = _read_json_object(folder / "scenario_manifest.json").get("scenario_datasets")
+            if scenario_sources:
+                branches = [entry["branch"] for entry in summary if isinstance(entry, dict) and entry.get("branch")]
+                dataset_name = "TH1 · TH2 · TH5"
             runs_map[run_id] = {
                 "run_id": run_id,
                 "folder_name": folder.name,
@@ -152,6 +158,8 @@ def discover_cnn_runs() -> List[Dict[str, Any]]:
                 "branches": sorted(set(branches)) or ["A", "B", "C"],
                 "dataset_name": dataset_name,
                 "dataset_id": dataset_id,
+                "scenario_dataset_ids": {name: source.get("dataset_id") for name, source in scenario_sources.items()}
+                if scenario_sources else None,
                 "metrics": metrics,
                 "source": "filesystem_cnn",
                 "path": stored_project_path(folder),
@@ -171,6 +179,58 @@ def find_cnn_run_dir(run_id: str) -> Optional[Path]:
         if candidate.is_dir():
             return candidate
     return None
+
+
+def _load_cm_csv_pair(seed_dir: Path, suffix: str) -> Tuple[List[List[int]], List[List[Optional[float]]]]:
+    """Safely load raw count and normalized (%) confusion matrices, preserving N/A cells as None."""
+    cm_raw_path = seed_dir / f"confusion_matrix_raw_{suffix}.csv"
+    cm_norm_path = seed_dir / f"confusion_matrix_norm_{suffix}.csv"
+    cm_raw: List[List[int]] = []
+    cm_norm: List[List[Optional[float]]] = []
+    if cm_raw_path.is_file():
+        with cm_raw_path.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.reader(handle):
+                if row:
+                    cm_raw.append([int(float(cell)) for cell in row])
+    if cm_norm_path.is_file():
+        with cm_norm_path.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.reader(handle):
+                if not row:
+                    continue
+                parsed_row: List[Optional[float]] = []
+                for cell in row:
+                    token = cell.strip()
+                    if not token or token.upper() == "N/A":
+                        parsed_row.append(None)
+                    else:
+                        val = float(token)
+                        parsed_row.append(round(val * 100.0, 2) if math.isfinite(val) else None)
+                cm_norm.append(parsed_row)
+    return cm_raw, cm_norm
+
+
+def _derive_per_class_from_cm(cm_raw: List[List[int]], class_names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Derive per-class precision, recall, F1, and support from a raw confusion matrix."""
+    if not cm_raw or len(cm_raw) != len(class_names):
+        return {}
+    mat = np.asarray(cm_raw, dtype=int)
+    if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, cname in enumerate(class_names):
+        tp = int(mat[k, k])
+        support = int(mat[k, :].sum())
+        pred_total = int(mat[:, k].sum())
+        prec = float(tp / pred_total) if pred_total > 0 else 0.0
+        rec = float(tp / support) if support > 0 else 0.0
+        f1 = float(2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        out[cname] = {
+            "precision": round(prec, 6),
+            "recall": round(rec, 6),
+            "f1": round(f1, 6),
+            "support": support,
+        }
+    return out
 
 
 def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict[str, Any]:
@@ -229,27 +289,29 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
             with open(met_path, "r", encoding="utf-8") as f:
                 metrics_data = json.load(f)
 
-        # Confusion Matrix
-        cm_raw_path = seed_dir / f"confusion_matrix_raw_{split_name}.csv"
-        cm_norm_path = seed_dir / f"confusion_matrix_norm_{split_name}.csv"
-        cm_raw = []
-        cm_norm = []
-        if cm_raw_path.is_file():
-            cm_raw = np.loadtxt(cm_raw_path, delimiter=",").astype(int).tolist()
-        if cm_norm_path.is_file():
-            cm_norm = (np.loadtxt(cm_norm_path, delimiter=",") * 100.0).round(2).tolist()
+        # Confusion Matrix (overall + per channel)
+        cm_raw, cm_norm = _load_cm_csv_pair(seed_dir, split_name)
+        cm_by_channel: Dict[str, Dict[str, Any]] = {}
+        known_channels = sorted(set((metrics_data.get("per_channel") or {}).keys()) | {"awgn", "rayleigh"})
+        for ch_key in known_channels:
+            safe_ch = "".join(c if (c.isalnum() or c in "_-") else "_" for c in str(ch_key))
+            ch_raw, ch_norm = _load_cm_csv_pair(seed_dir, f"{split_name}_{safe_ch}")
+            if ch_raw or ch_norm:
+                cm_by_channel[str(ch_key)] = {"raw": ch_raw, "norm": ch_norm}
 
         # Metadata
         meta_run_path = seed_dir / "run_metadata.json"
         best_epoch = None
         best_val_loss = None
         best_val_acc = None
+        best_validation_by_scenario = None
         if meta_run_path.is_file():
             with open(meta_run_path, "r", encoding="utf-8") as f:
                 rm = json.load(f)
                 best_epoch = rm.get("best_epoch")
                 best_val_loss = rm.get("best_val_loss")
                 best_val_acc = rm.get("best_val_acc")
+                best_validation_by_scenario = rm.get("best_validation_by_scenario")
 
         # Best checkpoint path
         ckpt_path = seed_dir / "best.pt"
@@ -260,6 +322,16 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
             except Exception:
                 pass
 
+        # Ensure per_class & per_class_by_channel exist even for legacy runs
+        if not metrics_data.get("per_class") and cm_raw:
+            metrics_data["per_class"] = _derive_per_class_from_cm(cm_raw, class_names)
+        if not metrics_data.get("per_class_by_channel") and cm_by_channel:
+            metrics_data["per_class_by_channel"] = {
+                ch_k: _derive_per_class_from_cm(ch_v["raw"], class_names)
+                for ch_k, ch_v in cm_by_channel.items()
+                if ch_v.get("raw")
+            }
+
         branch_details[b] = {
             "branch": b,
             "seed": int(seed_dir.name.replace("seed_", "")),
@@ -267,9 +339,11 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
             "best_epoch": best_epoch,
             "best_val_loss": sanitize_val(best_val_loss),
             "best_val_acc": sanitize_val(best_val_acc),
-            "metrics": metrics_data,
+            "best_validation_by_scenario": best_validation_by_scenario,
+            "metrics": sanitize_val(metrics_data),
             "confusion_matrix_raw": cm_raw,
             "confusion_matrix_norm": cm_norm,
+            "confusion_matrices_by_channel": sanitize_val(cm_by_channel),
             "has_checkpoint": ckpt_path.is_file(),
             "checkpoint_size_bytes": ckpt_path.stat().st_size if ckpt_path.is_file() else 0,
         }
@@ -292,6 +366,23 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
                 "size_bytes": f.stat().st_size,
             })
 
+    seed_aggregate = _read_json_object(run_dir / f"summary_aggregate_{split_name}.json")
+    latency_benchmark = _read_json_object(run_dir / f"latency_benchmark_{split_name}.json")
+
+    scenario_evaluation = _read_json_object(run_dir / "scenario_evaluation.json")
+    from Cnn.report_analysis import enrich_scenario_report
+    scenario_evaluation = enrich_scenario_report(run_dir, scenario_evaluation)
+    for row in scenario_evaluation.get("results", []):
+        scenario, branch, seed = row.get("scenario"), row.get("branch"), row.get("seed")
+        if scenario not in {"TH1", "TH2", "TH5"} or branch not in {"A", "B", "C"} or not isinstance(seed, int):
+            continue
+        if "confusion_matrices_by_channel" not in row:
+            report_dir = run_dir / "test_by_scenario" / scenario / f"branch_{branch}" / f"seed_{seed}"
+            row["confusion_matrices_by_channel"] = {}
+            for channel in ("awgn", "rayleigh"):
+                raw, _ = _load_cm_csv_pair(report_dir, f"test_{channel}")
+                if raw:
+                    row["confusion_matrices_by_channel"][channel] = raw
     dataset_id, dataset_name = _run_dataset_identity(run_dir)
     return {
         "dataset_id": dataset_id,
@@ -304,6 +395,10 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
         "split_evaluated": split_name,
         "class_names": class_names,
         "branch_details": branch_details,
+        "scenario_evaluation": scenario_evaluation or None,
+        "scenario_latency": _read_json_object(run_dir / "scenario_latency.json") or None,
+        "seed_aggregate": sanitize_val(seed_aggregate) if seed_aggregate else None,
+        "latency_benchmark": sanitize_val(latency_benchmark) if latency_benchmark else None,
         "comparative_curves": {
             "snr_curves_overall": snr_curves_overall,
             "snr_curves_awgn": snr_curves_awgn,
@@ -345,9 +440,11 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
     raw_c = None
     reference_ber = None
 
+    dataset_id = params.get("dataset_id")
+    record = get_dataset_record(dataset_id) if dataset_id else None
+    if dataset_id and not record:
+        raise ValueError("Hãy chọn dataset_id hợp lệ.")
     if source_mode == "dataset":
-        dataset_id = params.get("dataset_id")
-        record = get_dataset_record(dataset_id) if dataset_id else None
         if not record:
             raise ValueError("Hãy chọn dataset_id hợp lệ để lấy khung so sánh.")
         arrays, metadata = load_dataset(resolve_project_path(record["npz_path"]), validate=True)
@@ -374,7 +471,33 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
         snr_db = float(params.get("snr_db", 10.0))
         seed = int(params.get("seed", 2026))
         actual_frame_id = int(1 if params.get("frame_id") is None else params["frame_id"])
-        config = OFDMConfig(seed=seed)
+        if record:
+            path = resolve_project_path(record["npz_path"])
+            metadata = _read_json_object(path.with_name(f"{path.stem}_meta.json"))
+            if not metadata.get("config"):
+                raise ValueError("Dataset thiếu cấu hình OFDM để mô phỏng.")
+            config = OFDMConfig.from_dict({**metadata["config"], "seed": seed}, strict=False)
+            channels = metadata.get("effective_channel_types") or config.channel_types
+            if channel_type not in channels:
+                raise ValueError(f"Kịch bản đã chọn dùng kênh: {', '.join(channels)}.")
+        else:
+            config = OFDMConfig(seed=seed)
+            if run_id:
+                r_dir = find_cnn_run_dir(run_id)
+                if r_dir:
+                    scen_sources = _read_json_object(r_dir / "scenario_manifest.json").get("scenario_datasets", {})
+                    if scen_sources:
+                        first_src = scen_sources.get("TH1") or next(iter(scen_sources.values()), None)
+                        if isinstance(first_src, dict) and first_src.get("config"):
+                            config = OFDMConfig.from_dict({**first_src["config"], "seed": seed}, strict=False)
+                    else:
+                        manifest = _read_json_object(r_dir / "dataset_manifest.json")
+                        stored_data = manifest.get("data_path")
+                        if stored_data:
+                            data_p = resolve_project_path(stored_data)
+                            meta_obj = _read_json_object(data_p.with_name(f"{data_p.stem}_meta.json"))
+                            if meta_obj.get("config"):
+                                config = OFDMConfig.from_dict({**meta_obj["config"], "seed": seed}, strict=False)
         streams = np.random.SeedSequence(seed).spawn(4)
         simulation = simulate_single_frame(
             mod_type=mod_type, channel_type=channel_type, snr_db=snr_db,
@@ -406,13 +529,33 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
         trad_ber = reference_ber
 
     branch_predictions: Dict[str, Any] = {}
-    for branch in ("A", "B", "C"):
+    for branch in (chosen_branch,) if params.get("selected_only") else ("A", "B", "C"):
         try:
             checkpoint, _ = find_best_checkpoint_for_branch(branch, run_id, training_seed)
             model, checkpoint_data = load_model_checkpoint(checkpoint, device=torch.device("cpu"))
             classes = checkpoint_data.get("class_mapping")
             if not classes:
                 raise ValueError("Checkpoint thiếu class_mapping.")
+            sources = checkpoint_data.get("scenario_datasets")
+            window = branch_tensors[branch].shape[-1]
+            allowed_windows = (
+                {source["window_length"] for source in sources.values()}
+                if sources
+                else ({checkpoint_data["L"]} if checkpoint_data.get("L") is not None else set())
+            )
+            if allowed_windows and window not in allowed_windows:
+                raise ValueError("Độ dài cửa sổ chưa có trong các dataset huấn luyện.")
+            if record and list(metadata.get("modulations", [])) != classes:
+                raise ValueError("Dataset có thứ tự nhãn khác checkpoint.")
+            norm_info = checkpoint_data.get("norm_info")
+            if isinstance(norm_info, dict):
+                stored_eps = norm_info.get("epsilon")
+                if stored_eps is None:
+                    match = re.search(r"\+\s*([0-9.eE+-]+)\s*\)", norm_info.get("formula", ""))
+                    stored_eps = float(match[1]) if match else None
+                epsilon = metadata["config"]["norm_epsilon"] if record else config.norm_epsilon
+                if stored_eps is not None and not np.isclose(float(stored_eps), float(epsilon), rtol=1e-12, atol=0):
+                    raise ValueError("Chuẩn hóa RMS không khớp checkpoint.")
             tensor = torch.from_numpy(np.asarray(branch_tensors[branch])).float().unsqueeze(0)
             started = time.perf_counter()
             with torch.inference_mode():
@@ -451,7 +594,8 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "frame_info": {"frame_id": actual_frame_id, "true_modulation": mod_type,
                        "channel_type": channel_type, "snr_db": snr_db, "seed": seed,
-                       "source_mode": source_mode},
+                       "source_mode": source_mode, "dataset_id": dataset_id,
+                       "window_length": int(branch_tensors[chosen_branch].shape[-1])},
         "traditional_receiver": {
             "assumed_modulation": trad_mod, "is_assumed_correct": trad_mod == mod_type,
             "ber": sanitize_val(trad_ber),

@@ -148,6 +148,214 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPISandboxCli
     return FastAPISandboxClient(app)
 
 
+def test_train_all_scenario_branches_and_cancel_before_next_branch(client, monkeypatch):
+    from Web.backend.paths import get_cnn_runs_dir
+    from Web.backend.repositories import db
+    from Web.backend.workers import job_manager
+    import Cnn.train as training
+
+    base = client.get("/api/config/baseline").json()["config"]
+    ids = {}
+    for scenario, symbols, cp, seed in (("TH1", 2, 16, 3101), ("TH2", 4, 16, 3102), ("TH5", 4, 4, 3105)):
+        generated = client.post("/api/jobs", json={
+            "sync": True, "job_type": "dataset_generate", "payload": {
+                "dataset_name": scenario, "num_frames_per_condition": 6,
+                "snr_mode": "custom", "custom_snr_list": [10], "channel_types": ["awgn"],
+                "config": {**base, "cp_length": cp, "num_payload_symbols": symbols,
+                           "payload_window_length": 64 * symbols, "allow_isi": scenario == "TH5", "seed": seed},
+            },
+        }).json()["run"]
+        assert generated["status"] == "succeeded", generated.get("error_text")
+        ids[scenario] = generated["dataset_id"]
+
+    updates = []
+    update_job = job_manager.update_job
+
+    def capture(job_id, values):
+        updates.append(values)
+        return update_job(job_id, values)
+
+    monkeypatch.setattr(job_manager, "update_job", capture)
+    response = client.post("/api/jobs", json={
+        "sync": True, "job_type": "cnn_train", "payload": {
+            "branch": "ALL", "scenario_dataset_ids": ids, "device": "cpu", "epochs": 1, "batch_size": 8,
+        },
+    })
+    assert response.status_code == 200, response.json()
+    run = response.json()["run"]
+    assert run["status"] == "succeeded", run.get("error_text")
+    detail = client.get(f"/api/cnn/runs/{run['run_id']}").json()
+    assert set(detail["branch_details"]) == {"A", "B", "C"}
+    assert sum(a["name"].endswith("best.pt") for a in detail["artifacts"]) == 3
+    rows = detail["scenario_evaluation"]["results"]
+    assert {(r["branch"], r["scenario"]) for r in rows} == {(b, s) for b in "ABC" for s in ids}
+    assert all(len(detail["branch_details"][b]["history"]) == 1 for b in "ABC")
+    steps = [u["current_step"] for u in updates if "current_step" in u and " · Epoch " in u["current_step"]]
+    assert [step.split(" · ")[0] for step in steps] == ["Nhánh A (1/3)", "Nhánh B (2/3)", "Nhánh C (3/3)"]
+    ratios = [u["progress_ratio"] for u in updates if "progress_ratio" in u]
+    assert ratios == sorted(ratios)
+    assert ratios[-1] == 1.0
+    records_path = get_cnn_runs_dir() / "best_runs.json"
+    saved = json.loads(records_path.read_text(encoding="utf-8"))
+    assert {r["branch"] for r in saved["best_runs"]} == {"A", "B", "C"}
+
+    # Measure all three selected checkpoints without retraining; results are
+    # stored with one protocol and exposed beside the existing test report.
+    benchmark = client.post("/api/jobs", json={"sync": True, "job_type": "cnn_benchmark", "payload": {
+        "selections": [{"run_id": run["run_id"], "branch": b, "training_seed": 2026} for b in "ABC"],
+        "num_runs": 5, "warmup": 1,
+    }}).json()
+    assert benchmark["job"]["status"] == "succeeded", benchmark
+    measured = client.get(f"/api/cnn/runs/{run['run_id']}").json()
+    latency = measured["scenario_latency"]
+    assert latency["protocol"]["device"] == "cpu"
+    assert latency["protocol"]["benchmark_id"] == benchmark["job"]["job_id"]
+    assert len(latency["results"]) == 9
+    assert all(row["latency"]["cnn_forward"]["mean_ms"] > 0 and row["traditional"]["mean_ms"] > 0
+               for row in latency["results"])
+    for row in measured["scenario_evaluation"]["results"]:
+        assert sum(sum(map(sum, group["raw"])) for group in row["confusion_matrices_by_snr"].values()) == row["samples"]
+    assert (get_cnn_runs_dir() / run["run_id"] / "scenario_latency.csv").is_file()
+
+    def cancel_in_first_epoch(*args):
+        active = next(j for j in db.list_jobs() if j["status"] == "running" and j["job_type"] == "cnn_train")
+        job_manager.job_manager.request_cancel(active["job_id"])
+        return 1.0, 0.3
+
+    monkeypatch.setattr(training, "train_one_epoch", cancel_in_first_epoch)
+    cancelled = client.post("/api/jobs", json={
+        "sync": True, "job_type": "cnn_train", "payload": {
+            "branch": "ALL", "scenario_dataset_ids": ids, "device": "cpu", "epochs": 3,
+        },
+    }).json()
+    assert cancelled["job"]["status"] == "cancelled", cancelled
+    directory = get_cnn_runs_dir() / cancelled["run"]["run_id"]
+    assert len(list(directory.rglob("best.pt"))) == 1
+    assert not (directory / "branch_B").exists()
+    assert not (directory / "scenario_evaluation.json").exists()
+    assert json.loads(records_path.read_text(encoding="utf-8")) == saved
+
+
+def test_three_scenario_experiment_from_generation_to_inference(client: FastAPISandboxClient) -> None:
+    """Train exactly three checkpoints and reuse each on all three test datasets."""
+    base = client.get("/api/config/baseline").json()["config"]
+    ids, expected_lengths = {}, {}
+    for scenario, symbols, cp, seed, frames in (
+        ("TH1", 2, 16, 3101, 6), ("TH2", 4, 16, 3102, 8), ("TH5", 4, 4, 3105, 10),
+    ):
+        length = 64 * symbols
+        response = client.post("/api/jobs", json={
+            "sync": True, "job_type": "dataset_generate",
+            "payload": {"dataset_name": scenario, "num_frames_per_condition": frames,
+                        "snr_mode": "custom", "custom_snr_list": [10], "channel_types": ["rayleigh"],
+                        "config": {**base, "cp_length": cp, "num_payload_symbols": symbols,
+                                   "seed": seed, "allow_isi": scenario == "TH5", "payload_window_length": length}},
+        })
+        assert response.status_code == 200, response.json()
+        run = response.json()["run"]
+        assert run["status"] == "succeeded", run.get("error_text")
+        ids[scenario] = run["dataset_id"]
+        expected_lengths[scenario] = length
+
+    runs = {}
+    for branch in ("A", "B", "C"):
+        response = client.post("/api/jobs", json={
+            "sync": True, "job_type": "cnn_train",
+            "payload": {"branch": branch, "scenario_dataset_ids": ids, "device": "cpu", "epochs": 1, "batch_size": 8},
+        })
+        assert response.status_code == 200, response.json()
+        run = response.json()["run"]
+        assert run["status"] == "succeeded", run.get("error_text")
+        runs[branch] = run["run_id"]
+        detail = client.get(f"/api/cnn/runs/{run['run_id']}").json()
+        assert set(detail["branch_details"]) == {branch}
+        rows = detail["scenario_evaluation"]["results"]
+        assert all("rayleigh" in row["confusion_matrices_by_channel"] for row in rows)
+        for row in rows:
+            assert sum(map(sum, row["confusion_matrices_by_channel"]["rayleigh"])) == row["samples"]
+        assert {(row["scenario"], row["branch"], row["dataset_id"]) for row in rows} == {
+            (scenario, branch, dataset_id) for scenario, dataset_id in ids.items()
+        }
+        history = detail["branch_details"][branch]["history"]
+        assert len({history[0][f"{scenario}_train_batches"] for scenario in ids}) == 1
+        assert history[0]["val_macro_f1_worst"] == min(history[0][f"{scenario}_val_macro_f1"] for scenario in ids)
+        assert sum(item["name"].endswith("best.pt") for item in detail["artifacts"]) == 1
+
+        # Cross-run records are persisted automatically when training succeeds,
+        # and the list API exposes the exact checkpoint's validation scores.
+        from Web.backend.paths import get_cnn_runs_dir
+        saved_records = json.loads((get_cnn_runs_dir() / "best_runs.json").read_text(encoding="utf-8"))
+        record = next(r for r in saved_records["best_runs"] if r["branch"] == branch)
+        assert record["run_id"] == run["run_id"]
+        assert record["scenario_dataset_ids"] == ids
+        assert record["worst_macro_f1"] == pytest.approx(history[0]["val_macro_f1_worst"])
+        listing = client.get("/api/cnn/runs").json()
+        assert next(r for r in listing["best_runs"] if r["branch"] == branch) == record
+        assert next(r for r in listing["items"] if r["run_id"] == run["run_id"])["validation_records"]
+
+        # Older reports also expose channel-specific matrices without retraining.
+        report_path = Path(detail["run_dir"]) / "scenario_evaluation.json"
+        old_report = json.loads(report_path.read_text(encoding="utf-8"))
+        for row in old_report["results"]:
+            row.pop("confusion_matrices_by_channel")
+        report_path.write_text(json.dumps(old_report), encoding="utf-8")
+        upgraded = client.get(f"/api/cnn/runs/{run['run_id']}").json()["scenario_evaluation"]["results"]
+        assert all("rayleigh" in row["confusion_matrices_by_channel"] for row in upgraded)
+
+    # Switch from L=128 to L=256 using the same checkpoint and the stored OFDM configuration.
+    for scenario in ("TH1", "TH5"):
+        response = client.post("/api/cnn/receiver-compare", json={
+            "source_mode": "simulate", "dataset_id": ids[scenario], "run_id": runs["A"],
+            "branch": "A", "selected_only": True, "channel_type": "rayleigh",
+        })
+        assert response.status_code == 200, response.json()
+        assert response.json()["frame_info"]["window_length"] == expected_lengths[scenario]
+        assert set(response.json()["cnn_receiver"]["branch_predictions"]) == {"A"}
+        trace_response = client.post("/api/cnn/activation-trace", json={
+            "mode": "inference", "source_mode": "simulate", "dataset_id": ids[scenario],
+            "run_id": runs["A"], "branch": "A", "training_seed": 2026, "channel_type": "rayleigh",
+        })
+        assert trace_response.status_code == 200, trace_response.json()
+        trace = trace_response.json()
+        assert trace["frame_info"]["dataset_id"] == ids[scenario]
+        assert trace["inputs"]["A"]["shape"] == [1, 2, expected_lengths[scenario]]
+        assert set(trace["traces"]) == {"A"}
+        assert trace["traces"]["A"]["best_epoch"] == 1
+        assert trace["traces"]["A"]["checkpoint_metric"] == "worst_val_macro_f1"
+        assert "TH5_val_macro_f1" in trace["traces"]["A"]["history"][0]
+
+    # Verify re-evaluation writes back to the target run directory so GET /api/cnn/runs/{run_id} sees it.
+    from Web.backend.services.cnn_service import find_cnn_run_dir
+    run_a_dir = find_cnn_run_dir(runs["A"])
+    assert run_a_dir is not None
+    (run_a_dir / "scenario_evaluation.json").unlink()
+    assert client.get(f"/api/cnn/runs/{runs['A']}").json()["scenario_evaluation"] is None
+
+    response = client.post("/api/jobs", json={
+        "sync": True, "job_type": "cnn_evaluate", "payload": {"target_run_id": runs["A"], "split": "test"},
+    })
+    assert response.status_code == 200, response.json()
+    assert response.json()["run"]["status"] == "succeeded", response.json()["run"].get("error_text")
+    reloaded = client.get(f"/api/cnn/runs/{runs['A']}").json()
+    assert reloaded["scenario_evaluation"] is not None
+    assert len(reloaded["scenario_evaluation"]["results"]) == 3
+
+    # Verify activation trace simulated frame with TH5's stored L=256 config and run comparison metrics.
+    trace_resp = client.post("/api/cnn/activation-trace", json={
+        "mode": "inference", "source_mode": "simulate", "dataset_id": ids["TH5"],
+        "mod_type": "16QAM", "channel_type": "rayleigh", "snr_db": 10.0, "seed": 3105,
+        "run_id": runs["A"], "training_seed": 2026, "branch": "A",
+    })
+    assert trace_resp.status_code == 200, trace_resp.json()
+    assert trace_resp.json()["inputs"]["A"]["shape"] == [1, 2, 256]
+
+    cmp_runs = client.post("/api/runs/compare", json={"run_ids": [runs["A"], runs["C"]]})
+    assert cmp_runs.status_code == 200, cmp_runs.json()
+    cnn_rows = {r["run_id"]: r for r in cmp_runs.json()["cnn_classification_metrics"]}
+    assert cnn_rows[runs["A"]]["f1_A"] is not None
+    assert cnn_rows[runs["C"]]["f1_C"] is not None
+
+
 def test_capabilities_and_baseline_contract(client: FastAPISandboxClient) -> None:
     """Verify baseline parameters: 64 subcarriers, CP 16, 2 payload symbols, 1 preamble, 240 frame samples, L=128."""
     resp = client.get("/api/capabilities")
@@ -323,6 +531,26 @@ def test_dataset_estimation_generation_and_frame_inspection(client: FastAPISandb
     assert "Không có dữ liệu chẩn đoán" in f_view["missing_diagnostics_notice"]
     assert f_view["branches"]["A"]["normalized"]["length"] == 128
     assert f_view["branches"]["A"]["raw"] is None
+
+    # 3b. Filter frames by condition (modulation x channel x SNR x split)
+    flt_resp = client.get(
+        f"/api/datasets/{ds_id}/frames?mod_type=16QAM&channel_type=rayleigh&snr_db=15.0"
+    )
+    assert flt_resp.status_code == 200
+    flt_body = flt_resp.json()
+    assert flt_body["total_matching"] == 4
+    assert len(flt_body["items"]) == 4
+    assert all(
+        item["mod_type"] == "16QAM"
+        and item["channel_type"] == "rayleigh"
+        and item["snr_nominal_db"] == 15.0
+        for item in flt_body["items"]
+    )
+
+    empty_flt = client.get(f"/api/datasets/{ds_id}/frames?channel_type=awgn")
+    assert empty_flt.status_code == 200
+    assert empty_flt.json()["total_matching"] == 0
+    assert empty_flt.json()["items"] == []
 
     # 4. Corrupted dataset is rejected
     bad_npz = tmp_path / "corrupt.npz"
