@@ -251,13 +251,22 @@ export const App: React.FC = () => {
     { id: 'overview', label: 'Tổng quan' },
     { id: 'test_suite', label: 'Kiểm chứng thuật toán' },
     { id: 'ofdm_lab', label: 'Mô phỏng phát – thu' },
-    { id: 'dataset', label: 'Tập dữ liệu' },
+    { id: 'dataset', label: 'Sinh dữ liệu Test' },
     { id: 'cnn', label: 'Nhận dạng CNN' },
     { id: 'history', label: 'Lịch sử & Đối chiếu' },
   ];
+  const navIcons: Record<string, string> = {
+    overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+    test_suite: 'M9 4H5v17h14V4h-4 M9 3h6v4H9z M8 13l3 3 5-6',
+    ofdm_lab: 'M2 12h3l3-8 5 16 3-8h6',
+    dataset: 'M4 6c0-4 16-4 16 0s-16 4-16 0v12c0 4 16 4 16 0V6 M4 12c0 4 16 4 16 0',
+    cnn: 'M7 7h10v10H7z M9 2v5 M15 2v5 M9 17v5 M15 17v5 M2 9h5 M2 15h5 M17 9h5 M17 15h5',
+    history: 'M3 11a9 9 0 1 1 2 7 M3 4v7h7 M12 7v5l3 2',
+  };
 
   return (
     <div className="app-shell">
+      <a className="skip-link" href="#workspace">Đến nội dung chính</a>
       {/* Top Navigation Bar */}
       <header className="top-header">
         <div className="top-header-inner">
@@ -275,8 +284,10 @@ export const App: React.FC = () => {
                 key={item.id}
                 type="button"
                 className={`nav-tab-btn ${activeNav === item.id ? 'active' : ''}`}
+                aria-current={activeNav === item.id ? 'page' : undefined}
                 onClick={() => setActiveNav(item.id)}
               >
+                <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={navIcons[item.id]} /></svg>
                 {item.label}
               </button>
             ))}
@@ -295,7 +306,8 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      <main className="main-container">
+      <main className="main-container" id="workspace" tabIndex={-1}>
+        <div className="workspace-heading"><h2>{navItems.find(item=>item.id===activeNav)?.label}</h2><span>OFDM & CNN Lab</span></div>
         {bannerError && (
           <div className="banner banner-error">
             <span>{bannerError}</span>
@@ -371,6 +383,7 @@ export const App: React.FC = () => {
         {activeNav === 'cnn' && (
           <ErrorBoundary fallbackTitle="Lỗi hiển thị CNN">
             <CnnPage
+              onOpenTestData={()=>setActiveNav('dataset')}
               datasets={datasets}
               initialReadiness={capabilities?.cnn_readiness || null}
               activeConfig={activeConfig}

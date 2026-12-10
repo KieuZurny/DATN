@@ -148,6 +148,166 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPISandboxCli
     return FastAPISandboxClient(app)
 
 
+def test_ram_active_automatic_continuation_and_explicit_reset(client,monkeypatch):
+    import torch
+    import Cnn.train as training
+    monkeypatch.setattr(torch.cuda,'is_available',lambda:False)
+    monkeypatch.setattr(training,'_validation_metrics',lambda *args:{'loss':.5,'accuracy':.5,'macro_f1':.5})
+    payload={'branch':'C','epochs':2,'device':'cpu','val_samples':288,'test_samples':288,
+             'dynamic_config':{'samples_per_epoch':6,'batch_size':3,'payload_symbols_choices':[1]}}
+    for epoch in [2,4]:
+        response=client.post('/api/jobs',json={'job_type':'cnn_train','sync':True,'payload':payload})
+        assert response.status_code==200,response.json()
+        assert response.json()['job']['status']=='succeeded',response.json()['job'].get('error_text')
+        state=client.get('/api/cnn/ram-active').json()
+        assert state['branches']['C']['total_epochs']==epoch
+        assert state['branches']['C']['total_frames_seen']==epoch*6
+        assert not state['branches']['A']['has_weights']
+        detail=client.get('/api/cnn/runs/ram_active').json()
+        assert detail['branch_details']['C']['has_checkpoint']
+        assert [h['epoch'] for h in detail['branch_details']['C']['history']]==list(range(1,epoch+1))
+    listed=client.get('/api/cnn/runs').json()['items']
+    assert any(r['run_id']=='ram_active' for r in listed)
+    extra=client.post('/api/jobs',json={'job_type':'cnn_train','sync':True,'payload':{**payload,'branch':'A','epochs':1}})
+    assert extra.json()['job']['status']=='succeeded'
+    report=client.get('/api/cnn/runs/ram_active').json()['scenario_evaluation']
+    assert len(report['results'])==6 and {r['branch'] for r in report['results']}=={'A','C'}
+    assert client.post('/api/cnn/ram-active/reset',json={'branch':'C'}).status_code==422
+    reset=client.post('/api/cnn/ram-active/reset',json={'branch':'C','confirm':True})
+    assert reset.status_code==200 and not reset.json()['branches']['C']['has_weights']
+    assert reset.json()['branches']['A']['has_weights']
+
+
+def test_dynamic_training_without_dataset_stress_test_and_variable_trace(client,monkeypatch):
+    import torch
+    monkeypatch.setattr(torch.cuda,'is_available',lambda:False)
+    response=client.post('/api/jobs',json={'sync':True,'job_type':'cnn_train','payload':{
+        'branch':'ALL','epochs':1,'device':'cpu',
+        'val_samples':288,'test_samples':288,
+        'dynamic_config':{'samples_per_epoch':6,'batch_size':3,'payload_symbols_choices':[1,5]}}})
+    assert response.status_code==200,response.json()
+    run=response.json()['run']
+    assert run['status']=='succeeded',run.get('error_text')
+    detail=client.get(f"/api/cnn/runs/{run['run_id']}").json()
+    assert detail['training_mode']=='dynamic' and detail['architecture']=='se_rescnn1d'
+    assert detail['total_generated_frames'] == 18 and detail['peak_vram_mb'] == 0
+    listed = next(row for row in client.get('/api/cnn/runs').json()['items'] if row['run_id'] == run['run_id'])
+    assert listed['total_generated_frames'] == 18 and listed['dynamic_stream_manifest']['generator_version'] == 3
+    assert detail['storage']=='ram' and not list(Path(detail['run_dir']).rglob('*.npz'))
+    assert len(detail['scenario_evaluation']['results'])==9
+    assert (Path(detail['run_dir'])/'dynamic_stream_manifest.json').is_file()
+    assert all(detail['branch_details'][b]['total_generated_frames']==6 for b in 'ABC')
+    before=(Path(detail['run_dir'])/'scenario_evaluation.json').read_bytes()
+    stress=client.post('/api/cnn/arbitrary-eval',json={
+        'selections':[{'run_id':run['run_id'],'branch':b,'training_seed':2026} for b in 'ABC'],
+        'num_payload_symbols':32,'cp_length':0,'num_taps':16,'pdp':'exponential',
+        'snr_values':[7.3,25.0],'total_frames':150,'eval_seed':5})
+    assert stress.status_code==200,stress.json()
+    assert stress.json()['window_length']==2048 and stress.json()['has_isi']
+    assert len(stress.json()['results'])==3
+    assert all(sum(map(sum,r['confusion_matrix']))==150 for r in stress.json()['results'])
+    assert (Path(detail['run_dir'])/'scenario_evaluation.json').read_bytes()==before
+    trace=client.post('/api/cnn/activation-trace',json={'mode':'inference','source_mode':'simulate',
+        'run_id':run['run_id'],'branch':'A','training_seed':2026,'num_payload_symbols':5,'cp_length':0,'num_taps':16})
+    assert trace.status_code==200,trace.json()
+    layers=trace.json()['traces']['A']['layers']
+    assert len(layers)==7 and layers[0]['shape']==[1,2,320] and layers[3]['shape']==[1,1024]
+    live_request={'run_id':run['run_id'],'eval_seed':19,'num_payload_symbols':5,
+                  'cp_length':0,'num_taps':16,'channel_type':'both','total_frames':150,
+                  'snr_mode':'sweep','snr_min_db':7.3,'snr_max_db':25,'snr_step_db':17.7}
+    live=client.post('/api/cnn/live-test',json=live_request)
+    assert live.status_code==200,live.json()
+    actual=live.json()
+    for row in actual['branch_metrics'].values():
+        groups=row['per_channel_metrics']
+        assert set(groups)=={'awgn','rayleigh'}
+        assert sum(sum(m['support'] for m in g['per_class'].values()) for g in groups.values())==150
+        assert np.array_equal(np.asarray(row['confusion_matrix_raw']),sum(np.asarray(g['confusion_matrix_raw']) for g in groups.values()))
+    assert actual['config_summary']['has_isi'] and actual['config_summary']['waveform_disk_bytes']==0
+    assert set(actual['branch_metrics'])==set('ABC')
+    assert set(actual['visual_samples'])=={'QPSK','16QAM','64QAM'}
+    for name,frame in actual['visual_samples'].items():
+        assert frame['modulation']==name and 0<=frame['frame_index']<150
+        assert len(frame['A']['i'])==320 and frame['snr_db']==25
+        assert set(frame['branch_predictions'])==set('ABC')
+        assert len(frame['reference_constellation_B']['i'])=={'QPSK':4,'16QAM':16,'64QAM':64}[name]
+        assert frame['true_bit_count']==320*{'QPSK':2,'16QAM':4,'64QAM':6}[name]
+    again=client.post('/api/cnn/live-test',json=live_request).json()
+    assert again['visual_samples']==actual['visual_samples']
+    assert (Path(detail['run_dir'])/'scenario_evaluation.json').read_bytes()==before
+    from Cnn.ram_benchmark import evaluate_ram_run
+    manifest_path=Path(detail['run_dir'])/'scenario_manifest.json'
+    original=manifest_path.read_bytes()
+    tampered=json.loads(original)
+    tampered['ram_benchmark_config']['test_seed']+=1
+    manifest_path.write_text(json.dumps(tampered),encoding='utf-8')
+    try:
+        with pytest.raises(ValueError,match='benchmark RAM'):
+            evaluate_ram_run(detail['run_dir'],device='cpu')
+    finally:
+        manifest_path.write_bytes(original)
+    base=client.get('/api/config/baseline').json()['config']
+    generated=client.post('/api/jobs',json={'job_type':'dataset_generate','sync':True,'payload':{
+        'dataset_name':'test_npz_scoring','config':{**base,'num_payload_symbols':5,'payload_window_length':320,
+            'cp_length':0,'num_taps':10,'allow_isi':True},'num_frames_per_condition':6,
+        'channel_types':['awgn','rayleigh'],'snr_mode':'custom','custom_snr_list':[7.5,12.5]}}).json()['run']
+    assert generated['status']=='succeeded',generated.get('error_text')
+    from Web.backend.repositories.db import get_dataset_record
+    from ofdm.project_paths import resolve_project_path
+    record=get_dataset_record(generated['dataset_id'])
+    npz_path=resolve_project_path(record['npz_path'])
+    original_npz=npz_path.read_bytes()
+    selection=[{'run_id':run['run_id'],'branch':b,'training_seed':2026} for b in 'ABC']
+    for split in ['test','all']:
+        scored=client.post('/api/cnn/npz-test',json={'dataset_id':record['dataset_id'],'split':split,'selections':selection})
+        assert scored.status_code==200,scored.json()
+        result=scored.json()
+        assert set(result['branch_metrics'])==set('ABC')
+        assert result['config_summary']['total_frames']==(12 if split=='test' else 72)
+        with np.load(npz_path) as stored:
+            for frame in result['visual_samples'].values():
+                i=frame['frame_index']
+                if split=='test': assert stored['splits'][i]==2
+                np.testing.assert_array_equal(frame['A']['i'],stored['A'][i,0])
+                assert all(p['ber'] is None for p in frame['branch_predictions'].values())
+        assert npz_path.read_bytes()==original_npz
+    for override in [{'norm_epsilon':1e-10},{'modulations':['64QAM','QPSK','16QAM']}]:
+        bad=client.post('/api/jobs',json={'job_type':'dataset_generate','sync':True,'payload':{
+            'dataset_name':'incompatible_'+next(iter(override)),'config':{**base,**override},'num_frames_per_condition':6,
+            'channel_types':['awgn'],'snr_mode':'custom','custom_snr_list':[10]}}).json()['run']
+        assert bad['status']=='succeeded',bad.get('error_text')
+        rejected=client.post('/api/cnn/npz-test',json={'dataset_id':bad['dataset_id'],'selections':selection})
+        assert rejected.status_code==422
+    exponential_request={'dataset_name':'exponential_test','test_generator':True,
+        'config':{**base,'pdp':'exponential','cp_length':4,'num_taps':10,'allow_isi':True},
+        'num_frames_per_condition':6,'channel_types':['awgn','rayleigh'],
+        'snr_mode':'custom','custom_snr_list':[7.5]}
+    estimate=client.post('/api/datasets/estimate',json=exponential_request)
+    assert estimate.status_code==200,estimate.json()
+    assert estimate.json()['estimate']['total_samples']==36
+    exported=client.post('/api/jobs',json={'job_type':'dataset_generate','sync':True,'payload':exponential_request}).json()['run']
+    assert exported['status']=='succeeded',exported.get('error_text')
+    from Cnn.data import load_cnn_bundle
+    from Cnn.dynamic_ofdm import FrameConfig, generate_batch
+    arrays,meta,_=load_cnn_bundle(get_dataset_record(exported['dataset_id'])['npz_path'])
+    assert meta['config']['pdp']=='exponential' and meta['snr_reference']=='received'
+    assert set(arrays)=={'A','B','C','labels','snrs','frame_ids','splits'}
+    original_batch=generate_batch(FrameConfig(pdp='exponential',cp_length=4,num_taps=10,
+        channel_mode='awgn',snr_min_db=7.5,snr_max_db=7.5),6,seed=base['seed'],
+        epoch=0,batch_idx=0,namespace=3,labels=[0]*6,device='cpu')
+    for b in 'ABC':
+        np.testing.assert_array_equal(arrays[b][:6],original_batch[b].numpy())
+        np.testing.assert_allclose(np.mean(arrays[b]**2,axis=(1,2))*2,1,rtol=1e-5)
+    for split,count in [('test',6),('all',36)]:
+        scored=client.post('/api/cnn/npz-test',json={'dataset_id':exported['dataset_id'],'split':split,'selections':selection})
+        assert scored.status_code==200,scored.json()
+        assert scored.json()['config_summary']['total_frames']==count
+    viewed=client.get('/api/datasets/'+exported['dataset_id']+'/frames/1')
+    assert viewed.status_code==200 and viewed.json()['frame_record']['rms_C']>0
+    # The old OFDM path remains unchanged and rejects unsupported exponential PDP.
+    assert client.post('/api/datasets/estimate',json={**exponential_request,'test_generator':False}).status_code==422
+
+
 def test_train_all_scenario_branches_and_cancel_before_next_branch(client, monkeypatch):
     from Web.backend.paths import get_cnn_runs_dir
     from Web.backend.repositories import db

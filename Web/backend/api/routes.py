@@ -12,6 +12,7 @@ import uuid
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from Web.backend.api.schemas import CNNActivationTraceRequest
+from pydantic import BaseModel
 
 from Web.backend.adapters.cnn_contract import (
     TrainConfig,
@@ -238,7 +239,9 @@ def compare_runs_endpoint(req: CompareRunsRequest) -> Dict[str, Any]:
 @router.post("/datasets/estimate")
 def estimate_dataset_endpoint(req: DatasetEstimateRequest) -> Any:
     """Estimate sample count, split breakdown, and minimum ABC byte footprint prior to dataset generation."""
-    ok, cfg, _, errors = validate_and_derive_config(req.config)
+    from Web.backend.services.test_npz_generator import validate_test_npz_config
+    validator = validate_test_npz_config if req.test_generator else validate_and_derive_config
+    ok, cfg, _, errors = validator(req.config)
     if not ok or cfg is None:
         return JSONResponse(status_code=422, content={"valid": False, "errors": errors})
     try:
@@ -464,6 +467,61 @@ def cnn_receiver_compare_endpoint(req: CNNReceiverCompareRequest) -> Dict[str, A
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Lỗi mô phỏng so sánh bộ thu: {exc}") from exc
+
+
+from Web.backend.api.schemas import CNNArbitraryEvalRequest, CNNLiveTestRequest, CNNNPZTestRequest
+
+
+@router.post('/cnn/npz-test')
+def cnn_npz_test_endpoint(req: CNNNPZTestRequest):
+    from Web.backend.services.cnn_npz_test_service import evaluate_npz_test
+    try:
+        return evaluate_npz_test(req)
+    except (ValueError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=422,detail=str(exc)) from exc
+
+
+class RAMResetRequest(BaseModel):
+    branch: str
+    confirm: bool = False
+
+
+@router.get('/cnn/ram-active')
+def cnn_ram_active_endpoint():
+    from Web.backend.paths import get_cnn_runs_dir
+    from Cnn.ram_state import status
+    try:
+        return status(get_cnn_runs_dir()/'ram_active')
+    except (ValueError,RuntimeError) as exc:
+        raise HTTPException(status_code=422,detail=str(exc)) from exc
+
+
+@router.post('/cnn/ram-active/reset')
+def cnn_ram_reset_endpoint(req: RAMResetRequest):
+    from Web.backend.paths import get_cnn_runs_dir
+    from Cnn.ram_state import reset_branch
+    if not req.confirm: raise HTTPException(status_code=422,detail='Cần xác nhận xóa trọng số nhánh')
+    try:
+        return reset_branch(get_cnn_runs_dir()/'ram_active',req.branch)
+    except ValueError as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from exc
+
+
+@router.post('/cnn/live-test')
+def cnn_live_test_endpoint(req: CNNLiveTestRequest):
+    from Web.backend.services.cnn_live_service import run_live_test
+    try:
+        return run_live_test(req)
+    except (ValueError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+@router.post('/cnn/arbitrary-eval')
+def cnn_arbitrary_eval_endpoint(req: CNNArbitraryEvalRequest):
+    from Web.backend.services.cnn_arbitrary_service import evaluate_arbitrary
+    try:
+        return evaluate_arbitrary(req.model_dump())
+    except (ValueError,FileNotFoundError) as exc:
+        raise HTTPException(status_code=422,detail=str(exc)) from exc
 
 
 

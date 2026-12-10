@@ -60,7 +60,7 @@ def test_adapter_rejects_unknown_dataset_instead_of_guessing(monkeypatch):
 
 @pytest.mark.parametrize("payload,expected", [
     ({"dataset_id": "missing"}, "Dataset ID"),
-    ({}, "dataset_id"),
+    ({"training_mode": "dataset"}, "dataset_id"),
 ])
 def test_training_job_requires_unambiguous_dataset(tmp_path, monkeypatch, payload, expected):
     from Web.backend.repositories import db

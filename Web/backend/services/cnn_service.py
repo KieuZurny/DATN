@@ -89,6 +89,19 @@ def _run_dataset_identity(folder: Path) -> Tuple[Optional[str], str]:
     return manifest.get("dataset_id"), name or "Chưa xác định dataset"
 
 
+def _training_resource_totals(folder: Path) -> Dict[str, Any]:
+    """Aggregate executed frame counts across branches/seeds and maximum tensor memory."""
+    try:
+        entries = json.loads((folder / "training_summary.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        entries = []
+    entries = [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+    return {
+        "total_generated_frames": sum(entry.get("total_generated_frames", 0) or 0 for entry in entries),
+        "peak_vram_mb": max((entry.get("peak_vram_mb", 0) or 0 for entry in entries), default=0),
+    }
+
+
 def discover_cnn_runs() -> List[Dict[str, Any]]:
     """List database and CLI runs in the shared CNN store without duplicate entries."""
     runs_map: Dict[str, Dict[str, Any]] = {}
@@ -116,7 +129,7 @@ def discover_cnn_runs() -> List[Dict[str, Any]]:
             if not folder.is_dir() or folder.resolve() in seen_folders:
                 continue
             seen_folders.add(folder.resolve())
-            run_id = f"fs_cnn_{folder.name}"
+            run_id = 'ram_active' if folder.name=='ram_active' else f"fs_cnn_{folder.name}"
             if folder.name in runs_map or run_id in runs_map:
                 continue
             summary_file = folder / "training_summary.json"
@@ -151,7 +164,7 @@ def discover_cnn_runs() -> List[Dict[str, Any]]:
             runs_map[run_id] = {
                 "run_id": run_id,
                 "folder_name": folder.name,
-                "title": f"Lượt chạy CNN CLI: {folder.name}",
+                "title": "Bộ trọng số RAM hiện hành (A · B · C)" if folder.name == "ram_active" else f"Lượt chạy CNN CLI: {folder.name}",
                 "status": "cancelled" if cancelled else "succeeded",
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(folder.stat().st_ctime)),
                 "duration_sec": None,
@@ -164,6 +177,16 @@ def discover_cnn_runs() -> List[Dict[str, Any]]:
                 "source": "filesystem_cnn",
                 "path": stored_project_path(folder),
             }
+    for record in runs_map.values():
+        folder=find_cnn_run_dir(record['run_id'])
+        if folder:
+            info=_read_json_object(folder/'scenario_manifest.json')
+            stream=_read_json_object(folder/'dynamic_stream_manifest.json')
+            record.update(training_mode=info.get('training_mode','dataset'),architecture=info.get('architecture'),dynamic_stream_manifest=stream or None)
+            record.update(storage=info.get('storage','dataset'), benchmark_protocol=_read_json_object(folder/'seed_manifest.json') or None)
+            if info.get('storage') == 'ram':
+                record['dataset_name'] = 'RAM · G1 / G2 / G3'
+            record.update(_training_resource_totals(folder))
     return sorted(runs_map.values(), key=lambda item: str(item.get("created_at", "")), reverse=True)
 
 
@@ -253,6 +276,9 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
 
     available_seeds = sorted({int(path.name[5:]) for path in run_dir.glob("branch_*/seed_*")
                               if path.is_dir() and path.name[5:].isdigit()})
+    manifest=_read_json_object(run_dir/'scenario_manifest.json')
+    if manifest.get('persistent'):
+        available_seeds=[manifest['ram_benchmark_config']['train_seed']]
     if training_seed is not None and training_seed not in available_seeds:
         raise ValueError(f"Lượt chạy không có seed {training_seed}.")
     selected_seed = training_seed if training_seed is not None else (available_seeds[0] if available_seeds else None)
@@ -272,6 +298,7 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
         if selected_seed is None:
             continue
         seed_dir = b_folder / f"seed_{selected_seed}"
+        if run_dir.name=='ram_active': seed_dir=b_folder
         if not seed_dir.is_dir():
             continue
 
@@ -305,6 +332,7 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
         best_val_loss = None
         best_val_acc = None
         best_validation_by_scenario = None
+        rm = {}
         if meta_run_path.is_file():
             with open(meta_run_path, "r", encoding="utf-8") as f:
                 rm = json.load(f)
@@ -315,6 +343,9 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
 
         # Best checkpoint path
         ckpt_path = seed_dir / "best.pt"
+        if manifest.get('persistent'):
+            from Cnn.ram_state import checkpoint_for
+            ckpt_path=checkpoint_for(run_dir,b,selected_seed)
         if ckpt_path.is_file():
             try:
                 _, ckpt_dict = load_model_checkpoint(ckpt_path, device=torch.device("cpu"))
@@ -334,7 +365,9 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
 
         branch_details[b] = {
             "branch": b,
-            "seed": int(seed_dir.name.replace("seed_", "")),
+            "total_generated_frames":rm.get('total_generated_frames',0),
+            "peak_vram_mb":rm.get('peak_vram_mb',0),
+            "seed": selected_seed,
             "history": history,
             "best_epoch": best_epoch,
             "best_val_loss": sanitize_val(best_val_loss),
@@ -384,6 +417,8 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
                 if raw:
                     row["confusion_matrices_by_channel"][channel] = raw
     dataset_id, dataset_name = _run_dataset_identity(run_dir)
+    if _read_json_object(run_dir/'scenario_manifest.json').get('storage') == 'ram':
+        dataset_name = 'RAM · G1 / G2 / G3'
     return {
         "dataset_id": dataset_id,
         "dataset_name": dataset_name,
@@ -396,6 +431,12 @@ def get_cnn_run_detail(run_id: str, training_seed: Optional[int] = None) -> Dict
         "class_names": class_names,
         "branch_details": branch_details,
         "scenario_evaluation": scenario_evaluation or None,
+        'storage': _read_json_object(run_dir/'scenario_manifest.json').get('storage','dataset'),
+        'benchmark_protocol': _read_json_object(run_dir/'seed_manifest.json') or None,
+        'training_mode': _read_json_object(run_dir/'scenario_manifest.json').get('training_mode','dataset'),
+        'architecture':_read_json_object(run_dir/'scenario_manifest.json').get('architecture'),
+        'dynamic_stream_manifest':_read_json_object(run_dir/'dynamic_stream_manifest.json') or None,
+        **_training_resource_totals(run_dir),
         "scenario_latency": _read_json_object(run_dir / "scenario_latency.json") or None,
         "seed_aggregate": sanitize_val(seed_aggregate) if seed_aggregate else None,
         "latency_benchmark": sanitize_val(latency_benchmark) if latency_benchmark else None,
@@ -417,6 +458,11 @@ def find_best_checkpoint_for_branch(branch: str = "C", run_id: Optional[str] = N
     seed_glob = f"seed_{training_seed}" if training_seed is not None else "seed_*"
     if run_id:
         folder = find_cnn_run_dir(run_id)
+        if folder and _read_json_object(folder/'scenario_manifest.json').get('persistent'):
+            from Cnn.ram_state import checkpoint_for
+            path=checkpoint_for(folder,branch,training_seed)
+            if not path.is_file(): raise FileNotFoundError(f'Nhánh {branch} chưa có best.pt')
+            return path, []
         candidates = sorted(folder.glob(f"branch_{branch}/{seed_glob}/best.pt")) if folder else []
     else:
         candidates = sorted({path for base in _cnn_search_roots()
@@ -498,6 +544,8 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
                             meta_obj = _read_json_object(data_p.with_name(f"{data_p.stem}_meta.json"))
                             if meta_obj.get("config"):
                                 config = OFDMConfig.from_dict({**meta_obj["config"], "seed": seed}, strict=False)
+        from Web.backend.services.cnn_simulation_config import simulation_config
+        config = simulation_config(config,params)
         streams = np.random.SeedSequence(seed).spawn(4)
         simulation = simulate_single_frame(
             mod_type=mod_type, channel_type=channel_type, snr_db=snr_db,
@@ -543,7 +591,7 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
                 if sources
                 else ({checkpoint_data["L"]} if checkpoint_data.get("L") is not None else set())
             )
-            if allowed_windows and window not in allowed_windows:
+            if (checkpoint_data.get('fixed_length') or checkpoint_data.get('model_config',{}).get('architecture','legacy_cnn1d') == 'legacy_cnn1d') and allowed_windows and window not in allowed_windows:
                 raise ValueError("Độ dài cửa sổ chưa có trong các dataset huấn luyện.")
             if record and list(metadata.get("modulations", [])) != classes:
                 raise ValueError("Dataset có thứ tự nhãn khác checkpoint.")
@@ -571,7 +619,7 @@ def run_receiver_comparison(params: Dict[str, Any]) -> Dict[str, Any]:
                 "is_correct": prediction == mod_type,
                 "probabilities": {name: float(probabilities[i]) for i, name in enumerate(classes)},
                 "inference_time_ms": round(duration, 3),
-                "training_seed": int(checkpoint.parent.name.removeprefix("seed_")),
+                "training_seed": int(checkpoint.parent.name.removeprefix("seed_")) if checkpoint.parent.name.startswith('seed_') else checkpoint_data['training_seed'],
             }
         except Exception as exc:
             branch_predictions[branch] = {"branch": branch, "error": str(exc), "predicted_mod": "N/A", "is_correct": False}

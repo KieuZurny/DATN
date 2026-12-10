@@ -174,6 +174,7 @@ export const apiClient = {
   },
 
   async estimateDataset(params: {
+    test_generator?: boolean;
     config: OFDMConfigData;
     num_frames_per_condition: number;
     snr_mode: string;
@@ -295,6 +296,32 @@ export const apiClient = {
 
   async getCnnRun(runId: string, trainingSeed?: number): Promise<CNNRunDetail> {
     const { data } = await requestJson<CNNRunDetail>(`/cnn/runs/${encodeURIComponent(runId)}${trainingSeed === undefined ? '' : `?training_seed=${trainingSeed}`}`);
+    return data;
+  },
+
+  async getRamActive(): Promise<import('../types/api').RAMActiveState> {
+    const {status,data}=await requestJson<import('../types/api').RAMActiveState>('/cnn/ram-active');
+    if(status!==200)throw new Error((data as any).detail||'Không thể đọc trọng số hiện hành');return data;
+  },
+  async resetRamBranch(branch:string): Promise<import('../types/api').RAMActiveState> {
+    const {status,data}=await requestJson<import('../types/api').RAMActiveState>('/cnn/ram-active/reset',{method:'POST',body:JSON.stringify({branch,confirm:true})});
+    if(status!==200)throw new Error((data as any).detail||'Không thể xóa trọng số');return data;
+  },
+  async npzTestCnn(payload:{dataset_id:string;split:'test'|'all';selections:import('../types/api').CNNArbitraryEvalRequest['selections']}): Promise<import('../types/api').CNNLiveTestResponse> {
+    const {status,data}=await requestJson<import('../types/api').CNNLiveTestResponse>('/cnn/npz-test',{method:'POST',body:JSON.stringify(payload)});
+    if(status!==200)throw new Error((data as any).detail||'Không chấm được NPZ');return data;
+  },
+  async liveTestCnn(payload: import('../types/api').CNNLiveTestRequest): Promise<import('../types/api').CNNLiveTestResponse> {
+    const {status,data}=await requestJson<import('../types/api').CNNLiveTestResponse>('/cnn/live-test', {method:'POST',body:JSON.stringify(payload)});
+    if(status!==200) {
+      const detail=(data as any)?.detail;
+      throw new Error(typeof detail==='string'?detail:JSON.stringify(detail||data));
+    }
+    return data;
+  },
+
+  async evaluateArbitraryCnn(payload: import('../types/api').CNNArbitraryEvalRequest): Promise<import('../types/api').CNNArbitraryEvalResponse> {
+    const {data}=await requestJson<import('../types/api').CNNArbitraryEvalResponse>('/cnn/arbitrary-eval', {method:'POST',body:JSON.stringify(payload)});
     return data;
   },
 

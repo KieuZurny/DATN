@@ -9,6 +9,8 @@ export function CnnBestRuns({ records, runs, disabled, onSelect }: {
   disabled: boolean;
   onSelect: (record: CNNBestRun) => void;
 }) {
+  const ram = records.length > 0 && records.every(r=>r.storage==='ram');
+  const label = (s:typeof scenarios[number]) => ram ? ({TH1:'G1 · Ngắn không ISI',TH2:'G2 · Dài không ISI',TH5:'G3 · Đa đường có ISI'})[s] : s;
   function exportTable() {
     const rows = [
       ['Nhánh', 'Dataset TH1', 'Dataset TH2', 'Dataset TH5', 'F1 validation TH1 (%)',
@@ -32,17 +34,17 @@ export function CnnBestRuns({ records, runs, disabled, onSelect }: {
       Lần train sau có điểm thấp hơn sẽ giữ nguyên kết quả đã lưu.</p>
     <div className="table-wrap"><table className="data-table" aria-label="Kết quả CNN cao nhất qua các lần train">
       <caption style={{ textAlign: 'left', marginBottom: 8 }}>Bảng tổng hợp checkpoint tốt nhất của từng nhánh trên các bộ dữ liệu đã huấn luyện.</caption>
-      <thead><tr><th scope="col">Nhánh</th>{scenarios.map((s) => <th key={s} scope="col">{s} · F1 validation</th>)}
+      <thead><tr><th scope="col">Nhánh</th>{scenarios.map((s) => <th key={s} scope="col">{label(s)} · F1 validation</th>)}
         <th scope="col">F1 thấp nhất</th><th scope="col">F1 trung bình</th><th scope="col">Accuracy trung bình</th>
         <th scope="col">Epoch</th><th scope="col">Thao tác</th></tr></thead>
       <tbody>{(['A', 'B', 'C'] as const).map((branch) => {
         const record = records.find((r) => r.branch === branch);
-        return <tr key={branch}><th scope="row">{branch}</th>{record ? <>
+        return <tr key={branch}><th scope="row">{branch}{record&&<><br/><small>{record.training_mode==='dynamic'?'Sinh động':'Dataset tĩnh'}</small>{record.total_generated_frames?<><br/><small>{record.total_generated_frames.toLocaleString('vi-VN')} khung · {record.peak_vram_mb?.toFixed(0)} MB VRAM</small></>:null}</>}</th>{record ? <>
           {scenarios.map((s) => <td key={s}>{percent(record.validation_by_scenario[s].macro_f1)}
             <br /><small>{record.dataset_names[s]}</small></td>)}
           <td><strong>{percent(record.worst_macro_f1)}</strong></td><td>{percent(record.mean_macro_f1)}</td>
           <td>{percent(record.mean_accuracy)}</td><td>{record.best_epoch ?? '—'}</td>
-          <td><button type="button" className="btn btn-sm" disabled={disabled || scenarios.some((s) => !record.scenario_dataset_ids[s])
+          <td><button type="button" className="btn btn-sm" disabled={disabled || (record.storage!=='ram'&&scenarios.some((s) => !record.scenario_dataset_ids[s]))
             || !runs.some((run) => run.run_id === record.run_id)} onClick={() => onSelect(record)}>Dùng kết quả</button></td>
         </> : <td colSpan={8}>Chưa có kết quả huấn luyện hoàn tất.</td>}</tr>;
       })}</tbody>

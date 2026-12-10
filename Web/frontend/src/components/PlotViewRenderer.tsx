@@ -62,24 +62,81 @@ export const PlotView: React.FC<PlotViewProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
+    const isHeatmap = (data || []).some((t) => t?.type === 'heatmap');
+    const isLineChart =
+      !equalAspect &&
+      !isHeatmap &&
+      (data || []).some(
+        (t) => (t?.type === 'scatter' || !t?.type) && String(t?.mode || '').includes('lines')
+      );
+
+    const styledData = (data || []).map((trace) => {
+      if (!trace || typeof trace !== 'object') return trace;
+      if (trace.type === 'heatmap') {
+        return {
+          xgap: 3,
+          ygap: 3,
+          ...trace,
+          textfont: {
+            family: 'Inter, Segoe UI, system-ui, sans-serif',
+            size: 12.5,
+            ...(trace.textfont || {}),
+          },
+        };
+      }
+      if ((trace.type === 'scatter' || !trace.type) && String(trace.mode || '').includes('lines')) {
+        const hasMarkers = String(trace.mode || '').includes('markers');
+        return {
+          ...trace,
+          line: { width: 2.5, ...(trace.line || {}) },
+          ...(hasMarkers
+            ? {
+                marker: {
+                  size: 6.5,
+                  line: { width: 1.5, color: '#ffffff' },
+                  ...(trace.marker || {}),
+                },
+              }
+            : {}),
+        };
+      }
+      return trace;
+    });
+
     const baseXAxis: Record<string, any> = {
-      zeroline: true,
+      zeroline: equalAspect,
       zerolinecolor: '#cbd5e1',
-      gridcolor: '#f1f5f9',
+      zerolinewidth: 1,
+      showgrid: !isHeatmap,
+      gridcolor: '#e2e8f0',
+      griddash: 'dot',
+      showline: true,
       linecolor: '#cbd5e1',
-      mirror: true,
-      tickfont: { family: 'JetBrains Mono, Consolas, monospace', size: 11.5, color: '#334155' },
+      linewidth: 1,
+      mirror: false,
+      ticks: 'outside',
+      ticklen: 4,
+      tickcolor: '#cbd5e1',
+      tickfont: { family: 'JetBrains Mono, Consolas, monospace', size: 11.5, color: '#475569' },
       titlefont: { size: 12.5, color: '#0f172a' },
       ...(layout.xaxis || {}),
     };
 
     const baseYAxis: Record<string, any> = {
-      zeroline: true,
+      zeroline: equalAspect,
       zerolinecolor: '#cbd5e1',
-      gridcolor: '#f1f5f9',
+      zerolinewidth: 1,
+      showgrid: !isHeatmap,
+      gridcolor: '#e2e8f0',
+      griddash: 'dot',
+      showline: true,
       linecolor: '#cbd5e1',
-      mirror: true,
-      tickfont: { family: 'JetBrains Mono, Consolas, monospace', size: 11.5, color: '#334155' },
+      linewidth: 1,
+      mirror: false,
+      ticks: 'outside',
+      ticklen: 4,
+      tickcolor: '#cbd5e1',
+      tickfont: { family: 'JetBrains Mono, Consolas, monospace', size: 11.5, color: '#475569' },
       titlefont: { size: 12.5, color: '#0f172a' },
       ...(layout.yaxis || {}),
     };
@@ -99,9 +156,9 @@ export const PlotView: React.FC<PlotViewProps> = ({
     const mergedLayout: Record<string, any> = {
       autosize: true,
       height,
-      margin: { l: 54, r: 20, t: 24, b: 46, ...(layout.margin || {}) },
+      margin: { l: 56, r: 20, t: 28, b: 48, ...(layout.margin || {}) },
       paper_bgcolor: '#ffffff',
-      plot_bgcolor: '#ffffff',
+      plot_bgcolor: isHeatmap ? '#ffffff' : '#f8fafc',
       font: {
         family: 'Inter, Segoe UI, system-ui, sans-serif',
         size: 12.5,
@@ -110,13 +167,20 @@ export const PlotView: React.FC<PlotViewProps> = ({
       legend: {
         orientation: 'h',
         yanchor: 'bottom',
-        y: 1.02,
+        y: 1.03,
         xanchor: 'right',
         x: 1,
-        font: { size: 11.5 },
+        bgcolor: 'rgba(255, 255, 255, 0.85)',
+        font: { size: 11.5, color: '#334155' },
         ...(layout.legend || {}),
       },
-      hovermode: 'closest',
+      hovermode: isLineChart ? 'x unified' : 'closest',
+      hoverlabel: {
+        bgcolor: '#0f172a',
+        bordercolor: '#334155',
+        font: { family: 'Inter, Segoe UI, system-ui, sans-serif', size: 12, color: '#f8fafc' },
+        ...(layout.hoverlabel || {}),
+      },
       ...layout,
       xaxis: baseXAxis,
       yaxis: baseYAxis,
@@ -125,6 +189,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
     const config: Record<string, any> = {
       responsive: true,
       displaylogo: false,
+      displayModeBar: 'hover',
       modeBarButtonsToRemove: ['lasso2d', 'select2d'],
       toImageButtonOptions: {
         format: 'png',
@@ -135,7 +200,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
       },
     };
 
-    Plotly.react(el, data, mergedLayout, config);
+    Plotly.react(el, styledData, mergedLayout, config);
 
     const handleResize = () => {
       if (containerRef.current) {
@@ -172,7 +237,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
   };
 
   return (
-    <div style={{ border: '1px solid #e2e8f0', borderRadius: 8, background: '#fff', padding: 12 }}>
+    <div className="plot-panel">
       {(title || subtitle) && (
         <div
           style={{

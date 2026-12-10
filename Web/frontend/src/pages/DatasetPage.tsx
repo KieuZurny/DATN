@@ -14,10 +14,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/client';
 import { CollapsibleSection } from '../components/CollapsibleSection';
+import { CnnLiveTestStudio } from '../components/CnnLiveTestStudio';
 import { ExportMenu } from '../components/ExportMenu';
 import { PlotView } from '../components/PlotView';
 import { DatasetGenerator } from '../components/DatasetGenerator';
 import type {
+  CNNRunDetail,
+  CNNRunSummary,
   DatasetFrameListItem,
   DatasetFrameView,
   DatasetRecord,
@@ -48,6 +51,12 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
   onDatasetsChanged,
   onRunCompleted,
 }) => {
+  const [pageMode, setPageMode] = useState<'live_test' | 'npz_archive'>('live_test');
+  const [cnnRuns, setCnnRuns] = useState<CNNRunSummary[]>([]);
+  const [testDetails, setTestDetails] = useState<Partial<Record<'A' | 'B' | 'C', CNNRunDetail>>>({});
+  const [testLoadError, setTestLoadError] = useState<string>('');
+  const [testRefreshTick, setTestRefreshTick] = useState<number>(0);
+
   // Upload / Path Validation
   const [uploadNpzFile, setUploadNpzFile] = useState<File | null>(null);
   const [uploadMetaFile, setUploadMetaFile] = useState<File | null>(null);
@@ -104,6 +113,64 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
     const dsId = targetDatasetId ?? selectedDataset?.dataset_id ?? '';
     setFrameFilters({ datasetId: dsId, mod: '', channel: '', snr: '', split: '' });
   };
+
+  useEffect(() => {
+    if (pageMode !== 'live_test') return;
+    let current = true;
+    setTestLoadError('');
+    apiClient
+      .listCnnRuns()
+      .then((res) => {
+        if (!current) return;
+        setCnnRuns(res.items || []);
+      })
+      .catch((err: Error) => {
+        if (current) setTestLoadError(err.message || 'Không thể tải danh sách checkpoint CNN.');
+      });
+    return () => {
+      current = false;
+    };
+  }, [pageMode, testRefreshTick]);
+
+  const testBranchChoices = (b: 'A' | 'B' | 'C') => {
+    const valid = cnnRuns.filter((r) => r.status === 'succeeded' && r.branches.includes(b));
+    return [...valid].sort((a, c) => (a.run_id === 'ram_active' ? -1 : c.run_id === 'ram_active' ? 1 : 0));
+  };
+
+  const chosenTestIdsKey = JSON.stringify(
+    (['A', 'B', 'C'] as const).map((b) => testBranchChoices(b)[0]?.run_id || '')
+  );
+
+  useEffect(() => {
+    if (pageMode !== 'live_test') return;
+    let current = true;
+    const branches = ['A', 'B', 'C'] as const;
+    const loaded=new Map<string,Promise<CNNRunDetail>>();
+    Promise.all(branches.map(async b=>{
+      for(const choice of testBranchChoices(b)){
+        try{
+          if(!loaded.has(choice.run_id))loaded.set(choice.run_id,apiClient.getCnnRun(choice.run_id));
+          const detail=await loaded.get(choice.run_id)!;
+          if(detail.branch_details[b]?.has_checkpoint)return detail;
+        }catch{ /* Try the next saved checkpoint; never fabricate a prediction. */ }
+      }
+      return null;
+    }))
+      .then((values) => {
+        if (!current) return;
+        const next: Partial<Record<'A' | 'B' | 'C', CNNRunDetail>> = {};
+        values.forEach((v, i) => {
+          if (v) next[branches[i]] = v;
+        });
+        setTestDetails(next);
+      })
+      .catch((err: Error) => {
+        if (current) setTestLoadError(err.message || 'Không thể tải chi tiết checkpoint CNN.');
+      });
+    return () => {
+      current = false;
+    };
+  }, [pageMode, chosenTestIdsKey, testRefreshTick]);
 
   useEffect(() => {
     if (!selectedDatasetId && datasets.length > 0) {
@@ -230,11 +297,77 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
   const branchALen = frameView?.branches.A.normalized?.length || 128;
   const branchASampleIndices = Array.from({ length: branchALen }, (_, i) => i);
 
+  const chosenTestIds: string[] = JSON.parse(chosenTestIdsKey);
+
   return (
-    <div className="workbench-layout">
+    <div>
+      <div className="sub-tabs" style={{ marginBottom: 14 }}>
+        <button
+          type="button"
+          className={`sub-tab-btn ${pageMode === 'live_test' ? 'active' : ''}`}
+          onClick={() => setPageMode('live_test')}
+        >
+          Sinh dữ liệu Test (RAM/GPU)
+        </button>
+        <button
+          type="button"
+          className={`sub-tab-btn ${pageMode === 'npz_archive' ? 'active' : ''}`}
+          onClick={() => setPageMode('npz_archive')}
+        >
+          Kho tệp .npz (Lưu đĩa / Kiểm định)
+        </button>
+      </div>
+
+      {pageMode === 'live_test' ? (
+        <div>
+          <section className="card" style={{ marginBottom: 14 }}>
+            <div className="card-header">
+              <div>
+                <h3 className="card-title">Bộ trọng số tốt nhất đang dùng để Test (A · B · C)</h3>
+                <p className="card-subtitle">
+                  Tự động nạp file <code>best.pt</code> tốt nhất của từng nhánh (ưu tiên bộ trọng số RAM hiện hành).
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setTestRefreshTick((t) => t + 1)}
+              >
+                Làm mới
+              </button>
+            </div>
+            {testLoadError && <p role="alert">{testLoadError}</p>}
+            <div className="experiment-grid">
+              {(['A', 'B', 'C'] as const).map((b, idx) => {
+                const runId = testDetails[b]?.run_id || chosenTestIds[idx];
+                const bInfo = testDetails[b]?.branch_details[b];
+                return (
+                  <article key={b} className="card" style={{ marginBottom: 0 }}>
+                    <strong>Nhánh {b}</strong>
+                    <p style={{ margin: '6px 0 2px' }}>
+                      {bInfo?.has_checkpoint
+                        ? `best.pt tại epoch ${bInfo.best_epoch ?? '—'} · ${(bInfo.total_generated_frames || 0).toLocaleString('vi-VN')} khung đã học`
+                        : 'Chưa có trọng số'}
+                    </p>
+                    <small style={{ color: '#64748b' }}>
+                      {runId === 'ram_active'
+                        ? 'Nguồn: Bộ trọng số RAM hiện hành'
+                        : runId
+                        ? 'Nguồn: Checkpoint đã lưu trước đó'
+                        : 'Hãy huấn luyện ở tab Nhận dạng CNN'}
+                    </small>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+
+        </div>
+      ) : (
+        <div className="dataset-archive">
       {/* LEFT PANEL: Generator & External Validator */}
       <div className="control-panel">
-        <DatasetGenerator activeConfig={activeConfig} onDatasetsChanged={onDatasetsChanged} onCreated={(run) => {
+        <DatasetGenerator compactTest activeConfig={activeConfig} onDatasetsChanged={onDatasetsChanged} onCreated={(run) => {
           onRunCompleted(run);
           if (run.dataset_id) setSelectedDatasetId(run.dataset_id);
         }} />
@@ -1083,6 +1216,9 @@ export const DatasetPage: React.FC<DatasetPageProps> = ({
           </div>
         )}
       </div>
+    </div>
+      )}
+      <div hidden={pageMode!=='live_test'}><CnnLiveTestStudio details={testDetails} datasets={datasets}/></div>
     </div>
   );
 };

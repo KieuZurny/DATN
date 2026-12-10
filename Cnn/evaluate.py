@@ -48,6 +48,14 @@ def load_model_checkpoint(
         names = validate_class_names(ckpt["class_mapping"])
         if len(names) != m_cfg["num_classes"]:
             raise ValueError("Checkpoint class mapping length differs from model output classes")
+    arch = m_cfg.get("architecture")
+    if arch is None:
+        sd = ckpt["state_dict"]
+        arch = (
+            "se_rescnn1d"
+            if "res1.paths.0.weight" in sd
+            else ("multiscale_rescnn1d" if "stem_refine.0.weight" in sd else "legacy_cnn1d")
+        )
     model = CNN1D(
         num_classes=m_cfg["num_classes"],
         in_channels=m_cfg.get("in_channels", 2),
@@ -57,6 +65,8 @@ def load_model_checkpoint(
         conv2_kernel=m_cfg.get("conv2_kernel", 5),
         fc1_units=m_cfg.get("fc1_units", 64),
         dropout_rate=m_cfg.get("dropout_rate", 0.3),
+        architecture=arch,
+        moment_version=m_cfg.get('moment_version', 'absolute'),
     )
     model.load_state_dict(ckpt["state_dict"])
     model.to(device).eval()
@@ -97,6 +107,7 @@ def evaluate_dataset(
     device: torch.device,
     class_names: List[str],
     majority_class_index: Optional[int] = None,
+    *, batch_size: int = 64,
 ) -> Dict[str, Any]:
     """Evaluate logits in eval mode; majority class must be selected from training data."""
     class_names = validate_class_names(class_names)
@@ -121,7 +132,7 @@ def evaluate_dataset(
 
     all_preds, all_targets, all_probs = [], [], []
     all_fids, all_snrs, all_channels = [], [], []
-    loader = create_dataloader(dataset, batch_size=64, shuffle=False)
+    loader = create_dataloader(dataset, batch_size=batch_size, shuffle=False)
     was_training = model.training
     model.to(device).eval()
     try:

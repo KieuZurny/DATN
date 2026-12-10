@@ -148,7 +148,7 @@ def test_train_pipeline_loads_once_across_branches_and_seeds(
 
 
 def checkpoint_payload(path, metadata):
-    model = CNN1D(num_classes=3, conv1_channels=2, conv2_channels=3, fc1_units=4)
+    model = CNN1D(architecture="multiscale_rescnn1d", num_classes=3, conv1_channels=2, conv2_channels=3, fc1_units=4)
     return {
         "state_dict": model.state_dict(),
         "model_config": {"num_classes": 3, "conv1_channels": 2, "conv2_channels": 3, "fc1_units": 4},

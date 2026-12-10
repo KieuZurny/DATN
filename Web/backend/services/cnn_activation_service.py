@@ -51,18 +51,35 @@ def _trace_model(model, checkpoint_data: dict, sample: np.ndarray) -> dict:
         raise ValueError("Checkpoint thiếu mapping lớp hợp lệ.")
     sources = checkpoint_data.get("scenario_datasets")
     lengths = {source["window_length"] for source in sources.values()} if sources else {checkpoint_data.get("L")}
-    if sample.shape[-1] not in lengths:
+    if (checkpoint_data.get('fixed_length') or getattr(model,'architecture','legacy_cnn1d') == 'legacy_cnn1d') and sample.shape[-1] not in lengths:
         raise ValueError("Chiều dài cửa sổ không khớp checkpoint.")
     tensor = torch.from_numpy(np.array(sample, dtype=np.float32, copy=True)).unsqueeze(0)
     captured = {"input": tensor}
     handles = []
-    stages = [
-        ("conv1", model.relu1, "Conv1D + ReLU", f"{model.conv1.in_channels} → {model.conv1.out_channels} kênh; kernel {model.conv1.kernel_size[0]}"),
-        ("conv2", model.relu2, "Conv1D + ReLU", f"{model.conv2.in_channels} → {model.conv2.out_channels} kênh; kernel {model.conv2.kernel_size[0]}"),
-        ("pool", model.flatten, "AvgPool + Flatten", "Lấy trung bình theo chiều dài: (N, C, L) → (N, C, 1), sau đó Flatten thành (N, C)."),
-        ("dense", model.dropout, "Dense + ReLU", "Dropout được tắt trong chế độ suy luận (eval)."),
-        ("logits", model.fc2, "Logits", "Điểm phân loại chưa qua Softmax; không phải xác suất."),
-    ]
+    is_res = getattr(model, "architecture", "legacy_cnn1d") == "multiscale_rescnn1d"
+    if getattr(model,'architecture','') == 'se_rescnn1d':
+        third = 'moment lệch bậc ba có dấu' if getattr(model,'moment_version','absolute') == 'signed' else 'moment tuyệt đối bậc ba'
+        stages = [('conv1',model.relu1,'SE-ResBlock #1','128 kênh, kernel 1/5/3 giãn cách 8, SE attention.'),
+                  ('conv2',model.relu2,'SE-ResBlock #2–#3','192 → 256 kênh, GroupNorm và GELU.'),
+                  ('pool',model.flatten,'4-Moment Pool',f'Trung bình, độ lệch chuẩn, {third} và moment bậc bốn chuẩn hóa: 1024 chiều.'),
+                  ('dense',model.dropout,'Dense + LayerNorm','128 chiều, Dropout tắt khi suy luận.'),
+                  ('logits',model.fc2,'Logits','Ba điểm phân loại chưa qua Softmax.')]
+    elif is_res:
+        stages = [
+            ("conv1", model.relu1, f"ResBlock #1 (k=1,{model.conv1_kernel})", f"Stem điểm I/Q kháng xung + nhánh phần dư đa tỷ lệ k=1 & k={model.conv1_kernel} ({model.conv1_channels} kênh, GroupNorm + GELU)."),
+            ("conv2", model.relu2, f"ResBlock #2 (k=1,{model.conv2_kernel})", f"Khối phần dư đa tỷ lệ k=1 & k={model.conv2_kernel} ({model.conv2_channels} kênh, GroupNorm + GELU)."),
+            ("pool", model.flatten, "Mean+Std Pool", f"Gộp đa moment toàn khung (Trung bình + Độ lệch chuẩn) dọc chiều L → vector {model.conv2_channels * 2} chiều."),
+            ("dense", model.dropout, "Dense + LayerNorm", "Chiếu tuyến tính + LayerNorm + GELU; Dropout tắt trong chế độ suy luận (eval)."),
+            ("logits", model.fc2, "Logits", "Điểm phân loại chưa qua Softmax; không phải xác suất."),
+        ]
+    else:
+        stages = [
+            ("conv1", model.relu1, "Conv1D + ReLU", f"{model.conv1.in_channels} → {model.conv1.out_channels} kênh; kernel {model.conv1.kernel_size[0]}"),
+            ("conv2", model.relu2, "Conv1D + ReLU", f"{model.conv2.in_channels} → {model.conv2.out_channels} kênh; kernel {model.conv2.kernel_size[0]}"),
+            ("pool", model.flatten, "AvgPool + Flatten", "Lấy trung bình theo chiều dài: (N, C, L) → (N, C, 1), sau đó Flatten thành (N, C)."),
+            ("dense", model.dropout, "Dense + ReLU", "Dropout được tắt trong chế độ suy luận (eval)."),
+            ("logits", model.fc2, "Logits", "Điểm phân loại chưa qua Softmax; không phải xác suất."),
+        ]
     def capture(key):
         def hook(_module, _inputs, output):
             captured[key] = output.detach().clone()
@@ -96,15 +113,14 @@ def _trace_model(model, checkpoint_data: dict, sample: np.ndarray) -> dict:
 
 def _architecture(length: int) -> list[dict]:
     """Baseline structure only: no random weights or fabricated activations."""
-    config = TrainConfig()
     stages = [
-        ("input", "Đầu vào I/Q", [1, 2, length], "Hai hàng I và Q sau chuẩn hóa RMS."),
-        ("conv1", "Conv1D + ReLU", [1, config.conv1_channels, length], f"Kernel {config.conv1_kernel}, padding {(config.conv1_kernel - 1) // 2}."),
-        ("conv2", "Conv1D + ReLU", [1, config.conv2_channels, length], f"Kernel {config.conv2_kernel}, padding {(config.conv2_kernel - 1) // 2}."),
-        ("pool", "AvgPool + Flatten", [1, config.conv2_channels], "Trung bình theo chiều dài: (N, C, L) → (N, C, 1), sau đó Flatten thành (N, C)."),
-        ("dense", "Dense + ReLU", [1, config.fc1_units], "Dropout tắt khi suy luận."),
-        ("logits", "Logits", [1, 3], "Điểm phân loại trước Softmax."),
-        ("softmax", "Softmax", [1, 3], "Xác suất QPSK / 16QAM / 64QAM khi có checkpoint."),
+        ('input', 'I/Q', [1,2,length], 'I/Q chuẩn hóa RMS chung trên tín hiệu phức.'),
+        ('conv1', 'SE-ResBlock #1', [1,128,length], 'Tích chập đa tỷ lệ và trọng số chú ý SE.'),
+        ('conv2', 'SE-ResBlock #2–#3', [1,256,length], 'Mở rộng 192 rồi 256 kênh, GroupNorm và GELU.'),
+        ('pool', '4-Moment Pool', [1,1024], 'Trung bình, độ lệch chuẩn, moment lệch bậc ba có dấu và moment bậc bốn chuẩn hóa.'),
+        ('dense', 'Dense + LayerNorm', [1,128], 'Chiếu tuyến tính và chuẩn hóa LayerNorm.'),
+        ('logits', 'Logits', [1,3], 'Ba điểm phân loại chưa chuẩn hóa thành xác suất.'),
+        ('softmax', 'Softmax', [1,3], 'Cần checkpoint để tính xác suất từng lớp.'),
     ]
     return [{"key": key, "title": title, "shape": shape, "description": description,
              "channel_indices": [], "position_indices": [], "values": [], "channel_strengths": [],
@@ -191,6 +207,8 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
                         if isinstance(first_src, dict) and first_src.get("config"):
                             config = OFDMConfig.from_dict({**first_src["config"], "seed": params["seed"]}, strict=False)
                             dataset_name = f"Khung mô phỏng ({first_src.get('name', 'TH1')})"
+        from Web.backend.services.cnn_simulation_config import simulation_config
+        config = simulation_config(config,params)
         streams = np.random.SeedSequence(config.seed).spawn(4)
         simulation = simulate_single_frame(
             mod_type=params["mod_type"], channel_type=params["channel_type"], snr_db=params["snr_db"],
@@ -234,7 +252,9 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
             model, checkpoint = load_model_checkpoint(path, device=torch.device("cpu"))
             if checkpoint.get("branch") != branch:
                 raise ValueError("Nhánh ghi trong checkpoint không khớp nhánh được chọn.")
-            actual_seed = int(path.parent.name[5:])
+            actual_seed = int(path.parent.name[5:]) if path.parent.name.startswith('seed_') else checkpoint['training_seed']
+            if params['training_seed'] is not None and actual_seed != params['training_seed']:
+                raise ValueError('Seed checkpoint không khớp lựa chọn')
             if checkpoint.get("training_seed", actual_seed) != actual_seed:
                 raise ValueError("Seed trong checkpoint không khớp thư mục.")
             norm = checkpoint.get("norm_info", {})
@@ -247,7 +267,7 @@ def build_activation_trace(params: dict[str, Any]) -> dict:
             if not isinstance(stored_epsilon, (int, float)) or not math.isfinite(stored_epsilon) or not np.isclose(stored_epsilon, epsilon, rtol=1e-12, atol=0):
                 raise ValueError("Epsilon chuẩn hóa không khớp checkpoint.")
             trace = _trace_model(model, checkpoint, inputs[branch])
-            trace.update({"branch": branch, "training_seed": int(path.parent.name[5:]),
+            trace.update({"branch": branch, "training_seed": actual_seed,
                           "checkpoint": stored_project_path(path),
                           "best_epoch": checkpoint.get("best_epoch"),
                           "checkpoint_metric": checkpoint.get("checkpoint_metric"),

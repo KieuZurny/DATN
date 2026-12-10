@@ -38,8 +38,59 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+VALID_ARCHITECTURES = {"multiscale_rescnn1d", "legacy_cnn1d", "se_rescnn1d"}
+
+
+def _norm_groups(channels: int) -> int:
+    """Choose largest group count <= 8 dividing `channels` cleanly."""
+    for g in (8, 4, 2, 1):
+        if channels % g == 0:
+            return g
+    return 1
+
+
+class MultiScaleResBlock1D(nn.Module):
+    """Sionna-inspired 1D residual block combining pointwise (k=1) and local (k=kernel) paths."""
+
+    def __init__(self, channels: int, kernel_size: int) -> None:
+        super().__init__()
+        pad = (kernel_size - 1) // 2
+        half = channels // 2
+        groups = _norm_groups(channels)
+        self.pw1 = nn.Conv1d(channels, half, kernel_size=1, bias=False)
+        self.loc1 = nn.Conv1d(channels, channels - half, kernel_size=kernel_size, padding=pad, bias=False)
+        self.gn1 = nn.GroupNorm(groups, channels)
+        self.act1 = nn.GELU()
+        self.pw2 = nn.Conv1d(channels, channels, kernel_size=1, bias=False)
+        self.gn2 = nn.GroupNorm(groups, channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = torch.cat([self.pw1(x), self.loc1(x)], dim=1)
+        h = self.act1(self.gn1(h))
+        h = self.gn2(self.pw2(h))
+        return x + h
+
+
+class DualMomentPool1d(nn.Module):
+    """Length-invariant statistical pooling computing per-channel [Mean, Std] over L."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mu = x.mean(dim=-1, keepdim=True)
+        std = torch.sqrt(x.var(dim=-1, unbiased=False, keepdim=True) + 1e-6)
+        return torch.cat([mu, std], dim=1)
+
+
 class CNN1D(nn.Module):
-    """1D Convolutional Neural Network for OFDM Modulation Recognition."""
+    """1D Convolutional Neural Network for OFDM Modulation Recognition.
+
+    Supports:
+    - `se_rescnn1d` (default): Three SE residual blocks and four-moment pooling.
+    - `multiscale_rescnn1d`: Outlier-robust I/Q stem + Multi-Scale Residual
+      blocks (k=1 pointwise + k=conv_kernel local context with GroupNorm) + Dual-Moment
+      global pooling (Mean + Std), length-invariant across arbitrary window lengths L.
+    - `legacy_cnn1d`: Original 2-layer Conv1d + AdaptiveAvgPool1d architecture retained
+      for backward compatibility with earlier saved checkpoints.
+    """
 
     def __init__(
         self,
@@ -51,6 +102,8 @@ class CNN1D(nn.Module):
         conv2_kernel: int = 5,
         fc1_units: int = 64,
         dropout_rate: float = 0.3,
+        architecture: str = "se_rescnn1d",
+        moment_version: str = "signed",
     ) -> None:
         super().__init__()
 
@@ -67,7 +120,13 @@ class CNN1D(nn.Module):
             raise ValueError("Convolution kernels must be odd to preserve sequence length")
         if isinstance(dropout_rate, bool) or not isinstance(dropout_rate, (int, float)) or not 0 <= dropout_rate < 1:
             raise ValueError("dropout_rate must be in [0, 1)")
+        if architecture not in VALID_ARCHITECTURES:
+            raise ValueError(f"Unsupported architecture '{architecture}', expected one of {sorted(VALID_ARCHITECTURES)}")
 
+        self.architecture = architecture
+        if moment_version not in {'signed', 'absolute'}:
+            raise ValueError('Unsupported moment version')
+        self.moment_version = moment_version
         self.num_classes = num_classes
         self.in_channels = in_channels
         self.conv1_channels = conv1_channels
@@ -77,71 +136,120 @@ class CNN1D(nn.Module):
         self.fc1_units = fc1_units
         self.dropout_rate = dropout_rate
 
-        # Convolutional Feature Extraction
-        # padding = (kernel_size - 1) // 2 preserves sequence length L when stride=1
-        pad1 = (conv1_kernel - 1) // 2
-        self.conv1 = nn.Conv1d(
-            in_channels=in_channels,
-            out_channels=conv1_channels,
-            kernel_size=conv1_kernel,
-            stride=1,
-            padding=pad1,
-        )
-        self.relu1 = nn.ReLU()
+        if architecture == 'se_rescnn1d':
+            from Cnn.se_model import SEResBlock1D, QuadMomentPool1d
+            self.conv1_channels, self.conv2_channels, self.fc1_units = 128, 256, 128
+            self.conv1 = nn.Conv1d(6, 128, 1)
+            self.stem_refine = nn.Sequential(nn.GroupNorm(8, 128), nn.GELU())
+            self.res1 = SEResBlock1D(128, 128)
+            self.res2 = nn.Sequential(SEResBlock1D(128, 192), SEResBlock1D(192, 256))
+            self.relu1, self.relu2 = nn.Identity(), nn.Identity()
+            self.pool = QuadMomentPool1d(moment_version)
+            self.flatten = nn.Flatten(1)
+            self.pool_norm = nn.BatchNorm1d(1024, momentum=.05)
+            self.fc1 = nn.Linear(1024, 128)
+            self.fc_norm, self.relu3 = nn.LayerNorm(128), nn.GELU()
+            self.dropout, self.fc2 = nn.Dropout(dropout_rate), nn.Linear(128, num_classes)
+            nn.init.zeros_(self.fc2.bias)
+            return
 
-        pad2 = (conv2_kernel - 1) // 2
-        self.conv2 = nn.Conv1d(
-            in_channels=conv1_channels,
-            out_channels=conv2_channels,
-            kernel_size=conv2_kernel,
-            stride=1,
-            padding=pad2,
-        )
-        self.relu2 = nn.ReLU()
+        if architecture == "legacy_cnn1d":
+            pad1 = (conv1_kernel - 1) // 2
+            self.conv1 = nn.Conv1d(in_channels, conv1_channels, kernel_size=conv1_kernel, stride=1, padding=pad1)
+            self.relu1 = nn.ReLU()
+            pad2 = (conv2_kernel - 1) // 2
+            self.conv2 = nn.Conv1d(conv1_channels, conv2_channels, kernel_size=conv2_kernel, stride=1, padding=pad2)
+            self.relu2 = nn.ReLU()
+            self.pool = nn.AdaptiveAvgPool1d(1)
+            self.flatten = nn.Flatten(start_dim=1)
+            self.fc1 = nn.Linear(conv2_channels, fc1_units)
+            self.relu3 = nn.ReLU()
+            self.dropout = nn.Dropout(p=dropout_rate)
+            self.fc2 = nn.Linear(fc1_units, num_classes)
+        else:
+            g1, g2 = _norm_groups(conv1_channels), _norm_groups(conv2_channels)
+            # Pointwise stem on [I, Q, I_rob, Q_rob, r_rob, p_rob] preserves constellation rings & 4th-order moments
+            self.conv1 = nn.Conv1d(6, conv1_channels, kernel_size=1)
+            self.stem_refine = nn.Sequential(
+                nn.GroupNorm(g1, conv1_channels),
+                nn.GELU(),
+                nn.Conv1d(conv1_channels, conv1_channels, kernel_size=1, bias=False),
+                nn.GroupNorm(g1, conv1_channels),
+                nn.GELU(),
+            )
+            self.res1 = MultiScaleResBlock1D(conv1_channels, kernel_size=conv1_kernel)
+            self.relu1 = nn.GELU()
 
-        # Sequence-Length Agnostic Pooling: maps (N_b, 128, L) -> (N_b, 128, 1)
-        self.pool = nn.AdaptiveAvgPool1d(1)
-        self.flatten = nn.Flatten(start_dim=1)
+            self.conv2 = nn.Conv1d(conv1_channels, conv2_channels, kernel_size=1, bias=False)
+            self.stage2_norm = nn.Sequential(
+                nn.GroupNorm(g2, conv2_channels),
+                nn.GELU(),
+            )
+            self.res2 = MultiScaleResBlock1D(conv2_channels, kernel_size=conv2_kernel)
+            self.relu2 = nn.GELU()
 
-        # Classification Head
-        self.fc1 = nn.Linear(conv2_channels, fc1_units)
-        self.relu3 = nn.ReLU()
-        self.dropout = nn.Dropout(p=dropout_rate)
-        self.fc2 = nn.Linear(fc1_units, num_classes)
+            self.pool = DualMomentPool1d()
+            self.flatten = nn.Flatten(start_dim=1)
+            self.pool_norm = nn.BatchNorm1d(conv2_channels * 2, momentum=0.05)
+
+            self.fc1 = nn.Linear(conv2_channels * 2, fc1_units)
+            self.fc_norm = nn.LayerNorm(fc1_units)
+            self.relu3 = nn.GELU()
+            self.dropout = nn.Dropout(p=dropout_rate)
+            self.fc2 = nn.Linear(fc1_units, num_classes)
+            nn.init.zeros_(self.fc2.bias)
+
+    @staticmethod
+    def _build_iq_features(x: torch.Tensor) -> torch.Tensor:
+        """Build 6-channel outlier-robust pointwise I/Q & power features purely from (B, 2, L)."""
+        i_ch, q_ch = x[:, 0:1, :], x[:, 1:2, :]
+        r = torch.sqrt(i_ch * i_ch + q_ch * q_ch + 1e-8)
+        m1 = r.mean(dim=-1, keepdim=True) + 1e-6
+        r_clip = torch.minimum(r, 2.5 * m1)
+        rob_scale = torch.sqrt(torch.mean(r_clip * r_clip, dim=-1, keepdim=True) + 1e-6)
+        i_rob = torch.clamp(i_ch / rob_scale, -4.0, 4.0)
+        q_rob = torch.clamp(q_ch / rob_scale, -4.0, 4.0)
+        r_rob = torch.clamp(r / rob_scale, 0.0, 4.0)
+        p_rob = r_rob * r_rob - 1.0
+        return torch.cat([i_ch, q_ch, i_rob, q_rob, r_rob, p_rob], dim=1)
+
+    def _forward_features(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.architecture == 'se_rescnn1d':
+            h1 = self.relu1(self.res1(self.stem_refine(self.conv1(self._build_iq_features(x)))))
+            h2 = self.relu2(self.res2(h1))
+            h3 = self.pool(h2)
+            h4 = self.flatten(h3)
+            if h4.shape[0] > 1 or not self.training:
+                h4 = self.pool_norm(h4)
+            return h1, h2, h3, h4, self.relu3(self.fc_norm(self.fc1(h4)))
+        if self.architecture == "legacy_cnn1d":
+            h1 = self.relu1(self.conv1(x))
+            h2 = self.relu2(self.conv2(h1))
+            h3 = self.pool(h2)
+            h4 = self.flatten(h3)
+            h5 = self.relu3(self.fc1(h4))
+            return h1, h2, h3, h4, h5
+
+        feat = self._build_iq_features(x)
+        s1 = self.stem_refine(self.conv1(feat))
+        h1 = self.relu1(self.res1(s1))
+        s2 = self.stage2_norm(self.conv2(h1))
+        h2 = self.relu2(self.res2(s2))
+        h3 = self.pool(h2)
+        h4 = self.flatten(h3)
+        if h4.shape[0] > 1 or not self.training:
+            h4 = self.pool_norm(h4)
+        h5 = self.relu3(self.fc_norm(self.fc1(h4)))
+        return h1, h2, h3, h4, h5
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
-
-        Args:
-            x: Input tensor of shape (batch_size, 2, L), float32.
-               Row 0 is In-phase (I), Row 1 is Quadrature (Q).
-
-        Returns:
-            Logits of shape (batch_size, num_classes).
-        """
+        """Forward pass from (batch_size, 2, L) normalized I/Q tensor to raw logits (batch_size, num_classes)."""
         if x.ndim != 3 or x.shape[1] != self.in_channels or x.shape[0] == 0 or x.shape[2] == 0:
             raise ValueError(
                 f"Input tensor must have shape (batch_size, {self.in_channels}, L), got {tuple(x.shape)}"
             )
-
-        # Stage 1: Conv1 + ReLU -> (batch_size, conv1_channels, L)
-        h = self.relu1(self.conv1(x))
-
-        # Stage 2: Conv2 + ReLU -> (batch_size, conv2_channels, L)
-        h = self.relu2(self.conv2(h))
-
-        # Stage 3: Adaptive Average Pooling -> (batch_size, conv2_channels, 1)
-        h = self.pool(h)
-
-        # Stage 4: Flatten -> (batch_size, conv2_channels)
-        h = self.flatten(h)
-
-        # Stage 5: Dense + ReLU + Dropout -> (batch_size, fc1_units)
-        h = self.dropout(self.relu3(self.fc1(h)))
-
-        # Stage 6: Final Linear -> (batch_size, num_classes) [RAW LOGITS]
-        logits = self.fc2(h)
-        return logits
+        _, _, _, _, h5 = self._forward_features(x)
+        return self.fc2(self.dropout(h5))
 
     def count_parameters(self) -> int:
         """Return total number of trainable parameters."""
@@ -154,21 +262,12 @@ class CNN1D(nn.Module):
         dummy = torch.zeros((batch_size, self.in_channels, seq_len), dtype=parameter.dtype, device=parameter.device)
 
         with torch.no_grad():
-            h1 = self.relu1(self.conv1(dummy))
+            h1, h2, h3, h4, h5 = self._forward_features(dummy)
             shapes.append(("conv1_relu", tuple(h1.shape)))
-
-            h2 = self.relu2(self.conv2(h1))
             shapes.append(("conv2_relu", tuple(h2.shape)))
-
-            h3 = self.pool(h2)
             shapes.append(("adaptive_pool1d", tuple(h3.shape)))
-
-            h4 = self.flatten(h3)
             shapes.append(("flatten", tuple(h4.shape)))
-
-            h5 = self.relu3(self.fc1(h4))
             shapes.append(("fc1_relu", tuple(h5.shape)))
-
             h6 = self.fc2(h5)
             shapes.append(("logits", tuple(h6.shape)))
 

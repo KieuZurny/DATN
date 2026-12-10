@@ -15,6 +15,9 @@ export interface ActivationLayer {
 }
 
 export interface ActivationTraceRequest {
+  num_payload_symbols?:number;
+  cp_length?:number;
+  num_taps?:number;
   mode: 'architecture' | 'inference';
   source_mode: 'simulate' | 'dataset';
   dataset_id?: string;

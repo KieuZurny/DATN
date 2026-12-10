@@ -95,6 +95,44 @@ def test_cancelled_cnn_job_preserves_incomplete_artifacts_without_success_progre
     assert not list(output.rglob("metrics_test.json"))
 
 
+def test_dynamic_job_cancelled_between_batches_skips_remaining_branches(tmp_path, monkeypatch):
+    import Cnn.dynamic_training as dynamic
+    from Web.backend.repositories import db
+    from Web.backend.workers.job_manager import JobManager
+
+    monkeypatch.setenv("OFDM_WEB_RUNS_DIR", str(tmp_path / "dynamic_runtime"))
+    db.init_db()
+    manager = JobManager()
+    original = dynamic.generate_batch
+    generated = []
+
+    def cancel_after_generating_first_batch(*args, **kwargs):
+        result = original(*args, **kwargs)
+        generated.append(len(result["labels"]))
+        manager.request_cancel(db.list_jobs()[0]["job_id"])
+        return result
+
+    monkeypatch.setattr(dynamic, "generate_batch", cancel_after_generating_first_batch)
+    try:
+        job = manager.submit_job("cnn_train", {
+            "training_mode": "dynamic", "branch": "ALL", "epochs": 2, "device": "cpu",
+            "val_samples": 288, "test_samples": 288,
+            "dynamic_config": {"samples_per_epoch": 6, "batch_size": 3, "payload_symbols_choices": [1]},
+        }, sync=True)
+    finally:
+        manager._executor.shutdown(wait=True)
+
+    run = db.get_run(job["run_id"])
+    assert job["status"] == run["status"] == "cancelled"
+    assert generated == [3]
+    assert (job["progress_ratio"] or 0) < 1.0
+    output = tmp_path / "dynamic_runtime" / "cnn" / job["run_id"]
+    assert (output / "dynamic_stream_manifest.json").is_file()
+    assert not list(output.rglob("metrics_test.json"))
+    assert not (output / "branch_B").exists()
+    assert all(not artifact["complete"] for artifact in run["artifacts"])
+
+
 @pytest.mark.parametrize("branch_results,expected_status", [
     ([{"branch": "A"}], "succeeded"),
     ([{"branch": "A", "status": "success"}], "succeeded"),

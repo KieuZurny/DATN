@@ -72,10 +72,14 @@ def benchmark_scenario_run(run_dir, selections, *, benchmark_id, warmup=10, runs
             if progress_callback and progress_callback(len(rows), total) is False:
                 raise RuntimeError("Benchmark cancelled")
             checkpoint = directory / f"branch_{branch}" / f"seed_{seed}" / "best.pt"
+            if manifest.get('persistent'):
+                from Cnn.ram_state import checkpoint_for
+                checkpoint=checkpoint_for(directory,branch,seed)
             model, metadata = load_model_checkpoint(checkpoint, torch.device("cpu"))
             recorded = metadata.get("scenario_datasets", {}).get(scenario, {})
-            if (recorded.get("npz_sha256") != source["npz_sha256"]
-                    or recorded.get("json_sha256") != source["json_sha256"]):
+            if (recorded.get("benchmark_fingerprint") != source.get("benchmark_fingerprint")
+                    or recorded.get("npz_sha256") != source.get("npz_sha256")
+                    or recorded.get("json_sha256") != source.get("json_sha256")):
                 raise ValueError("Checkpoint scenario provenance does not match the benchmark configuration")
             if reference is None:
                 reference = _traditional_latency(config, warmup, runs)

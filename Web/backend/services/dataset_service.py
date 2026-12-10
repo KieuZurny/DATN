@@ -331,7 +331,9 @@ def generate_and_register_dataset(
     except FileExistsError as exc:
         raise FileExistsError(f"Thư mục '{ds_dir.name}' đã tồn tại. Hãy chọn tên dataset khác.") from exc
 
-    data_dict, full_meta = generate_dataset(
+    from Web.backend.services.test_npz_generator import TestNPZConfig, generate_test_npz
+    generator = generate_test_npz if isinstance(config, TestNPZConfig) else generate_dataset
+    data_dict, full_meta = generator(
         config=config,
         num_frames_per_condition=num_frames_per_condition,
         snr_list=snr_list,

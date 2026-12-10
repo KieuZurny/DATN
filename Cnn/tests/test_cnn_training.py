@@ -30,11 +30,11 @@ def test_seed_initialization_equivalence():
 
     # Model 1
     _ = set_seed(seed)
-    m1 = CNN1D(num_classes=3)
+    m1 = CNN1D(architecture="multiscale_rescnn1d", num_classes=3)
 
     # Model 2
     _ = set_seed(seed)
-    m2 = CNN1D(num_classes=3)
+    m2 = CNN1D(architecture="multiscale_rescnn1d", num_classes=3)
 
     for p1, p2 in zip(m1.parameters(), m2.parameters()):
         assert torch.all(torch.eq(p1, p2)), "Initial weights differ under the same seed!"
@@ -87,7 +87,7 @@ def test_independent_training_branches(tmp_path: Path):
     val_ds_B = OFDMDataset(val_tensors, val_labels, np.arange(100, 110), np.zeros(10), ["awgn"] * 10, "B", ["C0", "C1", "C2"])
 
     _ = set_seed(2026)
-    init_model = CNN1D(num_classes=3)
+    init_model = CNN1D(architecture="multiscale_rescnn1d", num_classes=3)
     shared_initial_state = copy.deepcopy(init_model.state_dict())
 
     cfg = TrainConfig(
@@ -140,7 +140,7 @@ def _small_training_case():
     y = np.array([0, 1, 2, 0, 1, 2], dtype=np.int64)
     train_ds = OFDMDataset(x, y, np.arange(6), np.zeros(6), ["awgn"] * 6, "A", names)
     val_ds = OFDMDataset(x, y, np.arange(100, 106), np.zeros(6), ["awgn"] * 6, "A", names)
-    model = CNN1D(conv1_channels=4, conv2_channels=8, fc1_units=4)
+    model = CNN1D(architecture="multiscale_rescnn1d", conv1_channels=4, conv2_channels=8, fc1_units=4)
     return cfg, names, train_ds, val_ds, copy.deepcopy(model.state_dict())
 
 
@@ -193,7 +193,7 @@ def test_training_rejects_cross_branch_validation_and_overlapping_frames(tmp_pat
 
 
 def test_empty_epoch_does_not_report_perfect_validation_loss():
-    model = CNN1D()
+    model = CNN1D(architecture="multiscale_rescnn1d")
     with pytest.raises(ValueError, match="no samples"):
         evaluate_split(model, [], nn.CrossEntropyLoss(), torch.device("cpu"))
 

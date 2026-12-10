@@ -27,7 +27,7 @@ def checkpoint_store(tmp_path, monkeypatch):
     folder = get_cnn_runs_dir() / "fixture"
     for index, branch in enumerate(("A", "B", "C")):
         torch.manual_seed(900 + index)
-        model = CNN1D(conv1_channels=4, conv2_channels=6, fc1_units=5)
+        model = CNN1D(architecture="multiscale_rescnn1d", conv1_channels=4, conv2_channels=6, fc1_units=5)
         path = folder / f"branch_{branch}" / "seed_12"
         path.mkdir(parents=True)
         torch.save({
@@ -48,7 +48,7 @@ def checkpoint_store(tmp_path, monkeypatch):
 
 def test_trace_matches_normal_forward_and_cleans_hooks_without_changing_weights():
     torch.manual_seed(42)
-    model = CNN1D().eval()
+    model = CNN1D(architecture="multiscale_rescnn1d").eval()
     sample = np.random.default_rng(3).normal(size=(2, 128)).astype(np.float32)
     before = {key: value.clone() for key, value in model.state_dict().items()}
     with torch.inference_mode():
@@ -57,7 +57,10 @@ def test_trace_matches_normal_forward_and_cleans_hooks_without_changing_weights(
     np.testing.assert_allclose(trace["logits"], expected.numpy(), rtol=1e-6, atol=1e-7)
     np.testing.assert_allclose(trace["probabilities"], torch.softmax(expected, dim=0).numpy(), rtol=1e-6)
     assert trace["predicted_class"] == ["B", "A", "C"][int(expected.argmax())]
-    assert [layer["shape"] for layer in trace["layers"]] == [[1,2,128],[1,64,128],[1,128,128],[1,128],[1,64],[1,3],[1,3]]
+    assert [layer["shape"] for layer in trace["layers"]] == [[1,2,128],[1,64,128],[1,128,128],[1,256],[1,64],[1,3],[1,3]]
+    legacy_model = CNN1D(architecture="legacy_cnn1d").eval()
+    legacy_trace = service._trace_model(legacy_model, {"class_mapping": ["B", "A", "C"], "L": 128}, sample)
+    assert [layer["shape"] for layer in legacy_trace["layers"]] == [[1,2,128],[1,64,128],[1,128,128],[1,128],[1,64],[1,3],[1,3]]
     assert all(not module._forward_hooks for module in model.modules())
     assert all(torch.equal(before[key], value) for key, value in model.state_dict().items())
     assert model.training is False
@@ -69,7 +72,7 @@ def test_trace_matches_normal_forward_and_cleans_hooks_without_changing_weights(
 
 
 def test_hooks_removed_after_forward_failure(monkeypatch):
-    model = CNN1D()
+    model = CNN1D(architecture="multiscale_rescnn1d")
     def fail(_input):
         raise RuntimeError("deliberate forward failure")
     monkeypatch.setattr(model.fc2, "forward", fail)
@@ -139,7 +142,7 @@ def test_partial_missing_checkpoint_is_per_branch_and_total_failure_is_error(che
         service.build_activation_trace(request(mode="inference",run_id="missing",training_seed=12))
 
 
-@pytest.mark.parametrize("update", [{"L":64},{"branch":"B"},{"training_seed":13},{"norm_info":{"type":"other"}}, {"norm_info":{"type":"window_rms_unit_energy","epsilon":1e-3}}])
+@pytest.mark.parametrize("update", [{"L":64,"fixed_length":True},{"branch":"B"},{"training_seed":13},{"norm_info":{"type":"other"}}, {"norm_info":{"type":"window_rms_unit_energy","epsilon":1e-3}}])
 def test_incompatible_checkpoint_not_presented_as_prediction(checkpoint_store, update):
     path=checkpoint_store/"branch_A/seed_12/best.pt"
     payload=torch.load(path,weights_only=True);payload.update(update);torch.save(payload,path)

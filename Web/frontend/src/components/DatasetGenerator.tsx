@@ -43,6 +43,7 @@ function generationPayload(draft: DatasetDraft) {
 }
 
 interface DatasetGeneratorProps {
+  compactTest?: boolean;
   activeConfig: OFDMConfigData;
   scenarioOnly?: boolean;
   onDatasetsChanged: () => Promise<void>;
@@ -50,14 +51,15 @@ interface DatasetGeneratorProps {
 }
 
 export function DatasetGenerator({
-  activeConfig, scenarioOnly = false, onDatasetsChanged, onCreated,
+  activeConfig, scenarioOnly = false, compactTest = false, onDatasetsChanged, onCreated,
 }: DatasetGeneratorProps) {
   const fieldsId = useId();
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // Generator Form
-  const [preset, setPreset] = useState<Preset>(scenarioOnly ? 'TH1' : 'active');
+  const [preset, setPreset] = useState<Preset>(compactTest ? 'custom' : scenarioOnly ? 'TH1' : 'active');
+  const [testSnr,setTestSnr]=useState({mode:'single',single:7.5,min:-10,max:20,step:2});
   const [drafts, setDrafts] = useState<Partial<Record<Preset, DatasetDraft>>>({});
   const draft = useMemo(() => {
     const value = drafts[preset] || makeDraft(preset, activeConfig);
@@ -68,7 +70,16 @@ export function DatasetGenerator({
   const updateDraft = (patch: Partial<DatasetDraft>) => setDrafts((prev) => ({
     ...prev, [preset]: { ...draft, ...patch },
   }));
-  const payload = useMemo(() => generationPayload(draft), [draft]);
+  const payload = useMemo(() => {
+    const p=generationPayload(draft);
+    if(!compactTest)return p;
+    const count=testSnr.step>0?Math.floor((testSnr.max-testSnr.min)/testSnr.step+1e-9)+1:0;
+    const values=testSnr.mode==='single'?[testSnr.single]:count>0&&count<=46?Array.from({length:count},(_,i)=>Number((testSnr.min+i*testSnr.step).toFixed(6))):[NaN];
+    return {...p,test_generator:draft.config.pdp==='exponential',snr_mode:'custom',custom_snr_list:values,
+      config:{...p.config,nfft:64,payload_window_length:64*draft.config.num_payload_symbols,
+        allow_isi:draft.channels.includes('rayleigh')&&draft.config.cp_length<draft.config.num_taps-1,
+        split_ratios:{train:0,val:0,test:1}}};
+  }, [draft,compactTest,testSnr]);
 
   // Live Estimate
   const [estimate, setEstimate] = useState<DatasetEstimate | null>(null);
@@ -144,6 +155,23 @@ export function DatasetGenerator({
       ? selectedChannels.filter((c) => c !== ch) : [...selectedChannels, ch] });
   };
 
+  if(compactTest)return <section className="card">
+    <h3>Sinh và lưu tệp .npz vào kho</h3>
+    <fieldset className="experiment-controls" disabled={busy!==null}><div className="experiment-grid">
+      {([['num_payload_symbols','Số ký hiệu Payload',1,32],['cp_length','Độ dài CP',0,32],['num_taps','Số tia Rayleigh',1,16],['seed','Seed bộ test',0,4294967295]] as const).map(([k,label,min,max])=><label key={k}>{label}<input className="form-input" type="number" min={min} max={max} value={draft.config[k]} onChange={e=>updateDraft({config:{...draft.config,[k]:Number(e.target.value)}})}/></label>)}
+      <label>Số khung/tổ hợp<input className="form-input" type="number" min={1} value={framesPerCondition} onChange={e=>updateDraft({frames:Number(e.target.value)})}/></label>
+      <label>Loại kênh<select className="form-select" value={selectedChannels.length===2?'both':selectedChannels[0]} onChange={e=>updateDraft({channels:e.target.value==='both'?['awgn','rayleigh']:[e.target.value]})}><option value="both">AWGN + Rayleigh</option><option value="rayleigh">Rayleigh</option><option value="awgn">AWGN</option></select></label>
+      <label>Phân bố trễ PDP<select className="form-select" value={draft.config.pdp} onChange={e=>updateDraft({config:{...draft.config,pdp:e.target.value as 'uniform'|'exponential'}})}><option value="uniform">Đều</option><option value="exponential">Mũ</option></select></label>
+      <label>Chế độ SNR<select className="form-select" value={testSnr.mode} onChange={e=>setTestSnr({...testSnr,mode:e.target.value})}><option value="single">Một mức SNR bất kỳ</option><option value="sweep">Quét dải SNR</option></select></label>
+      {(testSnr.mode==='single'?[['single','SNR (dB)']]:[['min','SNR đầu (dB)'],['max','SNR cuối (dB)'],['step','Bước SNR (dB)']]).map(([k,label])=><label key={k}>{label}<input className="form-input" type="number" step="any" value={testSnr[k as 'single']} onChange={e=>setTestSnr({...testSnr,[k]:Number(e.target.value)})}/></label>)}
+      <label>Tên tệp<input className="form-input" value={datasetName} onChange={e=>updateDraft({name:e.target.value})}/></label>
+    </div>
+    <p>Cửa sổ L = {draft.config.num_payload_symbols*64} mẫu · <span className={`status-badge ${payload.config.allow_isi?'status-warn':'status-pass'}`}>{payload.config.allow_isi?'Có nhiễu ISI':'Không ISI'}</span></p>
+    <button className="btn" type="button" onClick={()=>updateDraft({config:{...draft.config,seed:crypto.getRandomValues(new Uint32Array(1))[0]}})}>Đổi Seed ngẫu nhiên</button>{' '}
+    <button className="btn btn-primary" type="button" disabled={!estimate} onClick={()=>handleGenerateDataset()}>Sinh & lưu tệp .npz vào kho</button>
+    </fieldset>{draft.config.pdp==='exponential'&&<small>PDP mũ dùng bộ sinh Test RAM; SNR tham chiếu công suất sau kênh, được ghi rõ trong metadata.</small>}{estimate&&<p>Dự kiến {estimate.total_samples.toLocaleString('vi-VN')} khung (100% Test) cho ba lớp điều chế và các điều kiện đã chọn.</p>}
+    {(errorMessage||estimateError)&&<p role="alert">{errorMessage||estimateError}</p>}{statusMessage&&<p role="status">{statusMessage}</p>}
+  </section>;
   return (
         <div className="card">
           <div className="card-header">

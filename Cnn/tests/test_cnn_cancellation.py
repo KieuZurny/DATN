@@ -32,7 +32,7 @@ def test_cancellation_preserves_true_best_completed_epoch(tmp_path, monkeypatch,
     labels = np.array([0, 1, 2, 0, 1, 2], dtype=np.int64)
     train_ds = OFDMDataset(tensors, labels, np.arange(6), np.zeros(6), ["awgn"] * 6, "A", names)
     val_ds = OFDMDataset(tensors, labels, np.arange(100, 106), np.zeros(6), ["awgn"] * 6, "A", names)
-    initial = CNN1D(conv1_channels=2, conv2_channels=3, fc1_units=4).state_dict()
+    initial = CNN1D(architecture="multiscale_rescnn1d", conv1_channels=2, conv2_channels=3, fc1_units=4).state_dict()
     completed_epochs = []
     remaining_losses = iter(losses)
 

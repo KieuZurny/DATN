@@ -33,6 +33,7 @@ import type {
 } from '../types/api';
 
 interface CnnPageProps {
+  onOpenTestData: () => void;
   datasets: DatasetRecord[];
   initialReadiness: CNNReadinessStatus | null;
   activeConfig: OFDMConfigData;
@@ -41,11 +42,11 @@ interface CnnPageProps {
 }
 
 export const CnnPage: React.FC<CnnPageProps> = ({
-  datasets, initialReadiness, activeConfig, onDatasetsChanged, onRunCompleted,
+  datasets, initialReadiness, activeConfig, onDatasetsChanged, onRunCompleted,onOpenTestData,
 }) => {
   // Navigation tabs for the 3 main areas
-  const [activeArea, setActiveArea] = useState<CnnArea>('dataset');
-  const [workflow, setWorkflow] = useState<'scenarios' | 'single'>('scenarios');
+  const [activeArea, setActiveArea] = useState<CnnArea>('train');
+  const [workflow] = useState<'scenarios' | 'single'>('scenarios');
   const singleDataset = workflow === 'single';
 
   // General & Dataset State
@@ -511,48 +512,41 @@ export const CnnPage: React.FC<CnnPageProps> = ({
 
   return (
     <div>
-      <label className="form-group" style={{ display: 'block', maxWidth: 300 }}>
-        <span className="form-label">Chế độ làm việc</span>
-        <select className="form-select" value={workflow} onChange={(event) => setWorkflow(event.target.value as typeof workflow)}>
-          <option value="scenarios">Thí nghiệm TH1 · TH2 · TH5</option>
-          <option value="single">Một dataset</option>
-        </select>
-      </label>
       {/* Navigation Tabs */}
       <div className="sub-tabs" style={{ marginBottom: 16 }}>
-        <button
+        {singleDataset && <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'dataset' ? 'active' : ''}`}
           onClick={() => setActiveArea('dataset')}
         >
           Khu vực 1: Dữ liệu & Split
-        </button>
+        </button>}
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'train' ? 'active' : ''}`}
           onClick={() => setActiveArea('train')}
         >
-          Khu vực 2: Huấn luyện
+          Khu vực 1: Huấn luyện RAM/GPU
         </button>
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'compare' ? 'active' : ''}`}
           onClick={() => setActiveArea('compare')}
         >
-          Khu vực 3: Đánh giá & So sánh
+          Khu vực 2: Kiểm thử & Quan sát
         </button>
         <button
           type="button"
           className={`sub-tab-btn ${activeArea === 'flow' ? 'active' : ''}`}
           onClick={() => setActiveArea('flow')}
         >
-          Trực quan CNN
+          Khu vực 3: Luồng tín hiệu CNN
         </button>
       </div>
       <div hidden={singleDataset}>
         <CnnScenarioExperiment datasets={datasets} active={!singleDataset} area={activeArea}
           activeConfig={activeConfig} onDatasetsChanged={onDatasetsChanged}
-          onRunCompleted={onRunCompleted} onGoTo={setActiveArea} />
+          onRunCompleted={onRunCompleted} onGoTo={setActiveArea} onOpenTestData={onOpenTestData} />
       </div>
       {singleDataset && activeArea === 'flow' && <CnnFlowView datasets={datasets} runs={cnnRuns} />}
 
@@ -1575,7 +1569,11 @@ export const CnnPage: React.FC<CnnPageProps> = ({
                 <div className="form-group" style={{ marginBottom: 0, flex: 1 }}>
                   <label className="form-label">Nhánh</label>
                   <select className="form-select" value={compareBranch} onChange={(event) => setCompareBranch(event.target.value)}>
-                    {['A', 'B', 'C'].map((b) => <option key={b} value={b}>{b}</option>)}
+                    {['A', 'B', 'C'].map((b) => (
+                      <option key={b} value={b} disabled={!!runDetail && !runDetail.branch_details[b]}>
+                        {b}{runDetail && !runDetail.branch_details[b] ? ' (chưa có checkpoint)' : ''}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -1811,9 +1809,15 @@ export const CnnPage: React.FC<CnnPageProps> = ({
                                 <td className="mono" style={{ fontWeight: 700 }}>{p.predicted_mod || 'N/A'}</td>
                                 <td className="mono">{p.confidence_pct ? `${p.confidence_pct.toFixed(1)}%` : 'N/A'}</td>
                                 <td>
-                                  <span className={`status-badge ${p.is_correct ? 'status-pass' : 'status-warn'}`}>
-                                    {p.is_correct ? 'ĐÚNG' : 'SAI'}
-                                  </span>
+                                  {p.error ? (
+                                    <span className="status-badge" style={{ background: '#f1f5f9', color: '#475569' }} title={p.error}>
+                                      Chưa có mô hình
+                                    </span>
+                                  ) : (
+                                    <span className={`status-badge ${p.is_correct ? 'status-pass' : 'status-warn'}`}>
+                                      {p.is_correct ? 'ĐÚNG' : 'SAI'}
+                                    </span>
+                                  )}
                                 </td>
                               </tr>
                             );

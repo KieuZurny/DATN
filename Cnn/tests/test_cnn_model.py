@@ -20,6 +20,7 @@ def test_cnn_forward_shapes_and_lengths():
     """Verify forward pass output shape (N_b, K) for various batch sizes and lengths L."""
     num_classes = 3
     model = CNN1D(num_classes=num_classes, in_channels=2)
+    assert model.architecture == "se_rescnn1d"
     model.eval()
 
     # Test batch_size=1 and batch_size=16 with baseline L=128
@@ -193,3 +194,36 @@ def test_benchmark_honors_model_dtype_and_restores_training_state():
         benchmark_latency(model, input_shape=(3, 16), num_warmup=0, num_runs=1)
     assert model.training
     assert next(model.parameters()).device == original_device
+
+
+def test_legacy_and_multiscale_checkpoint_compatibility(tmp_path):
+    """Ensure both legacy_cnn1d and multiscale_rescnn1d load accurately via load_model_checkpoint."""
+    from Cnn.evaluate import load_model_checkpoint
+
+    x = torch.randn(2, 2, 128, dtype=torch.float32)
+    for arch, include_arch_key in [
+        ("legacy_cnn1d", False),
+        ("legacy_cnn1d", True),
+        ("multiscale_rescnn1d", True),
+        ("multiscale_rescnn1d", False),
+    ]:
+        model = CNN1D(num_classes=3, architecture=arch).eval()
+        m_cfg = {
+            "num_classes": 3,
+            "in_channels": 2,
+            "conv1_channels": 64,
+            "conv1_kernel": 7,
+            "conv2_channels": 128,
+            "conv2_kernel": 5,
+            "fc1_units": 64,
+            "dropout_rate": 0.3,
+        }
+        if include_arch_key:
+            m_cfg["architecture"] = arch
+        ckpt_path = tmp_path / f"ckpt_{arch}_{int(include_arch_key)}.pt"
+        torch.save({"model_config": m_cfg, "state_dict": model.state_dict()}, ckpt_path)
+
+        loaded, _ = load_model_checkpoint(ckpt_path, torch.device("cpu"))
+        assert loaded.architecture == arch
+        with torch.inference_mode():
+            np.testing.assert_allclose(model(x).numpy(), loaded(x).numpy(), rtol=1e-6, atol=1e-7)

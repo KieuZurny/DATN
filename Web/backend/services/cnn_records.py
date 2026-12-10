@@ -54,8 +54,10 @@ def refresh_best_cnn_runs(runs=None):
             sources = manifest.get("scenario_datasets", {}) if isinstance(manifest, dict) else {}
             if not isinstance(sources, dict) or set(sources) != set(SCENARIOS):
                 continue
-            if any(not isinstance(sources[s], dict) or not sources[s].get("npz_sha256")
-                   or not sources[s].get("json_sha256") for s in SCENARIOS):
+            if any(not isinstance(sources[s], dict) or not (
+                sources[s].get('benchmark_fingerprint') or
+                (sources[s].get("npz_sha256") and sources[s].get("json_sha256"))
+            ) for s in SCENARIOS):
                 continue
             summary = _read(directory / "training_summary.json", [])
             if not isinstance(summary, list):
@@ -67,6 +69,9 @@ def refresh_best_cnn_runs(runs=None):
                 if branch not in ("A", "B", "C") or type(seed) is not int:
                     continue
                 checkpoint = directory / f"branch_{branch}" / f"seed_{seed}" / "best.pt"
+                if manifest.get('persistent'):
+                    from Cnn.ram_state import checkpoint_for
+                    checkpoint=checkpoint_for(directory,branch,seed)
                 metrics = entry.get("best_validation_by_scenario")
                 if not checkpoint.is_file() or not isinstance(metrics, dict):
                     continue
@@ -76,12 +81,17 @@ def refresh_best_cnn_runs(runs=None):
                     continue
                 f1 = [metrics[s]["macro_f1"] for s in SCENARIOS]
                 record = {
+                    'storage': manifest.get('storage','dataset'),
+                    'training_mode':entry.get('training_mode','dataset'),
+                    'architecture':entry.get('architecture','multiscale_rescnn1d'),
+                    'peak_vram_mb':entry.get('peak_vram_mb',0),
+                    'total_generated_frames':entry.get('total_generated_frames',0),
                     "run_id": run["run_id"], "branch": branch, "training_seed": seed,
                     "best_epoch": entry.get("best_epoch"),
-                    "checkpoint_path": stored_project_path(checkpoint),
+                    "checkpoint_path": Path(stored_project_path(checkpoint)).as_posix(),
                     "scenario_dataset_ids": {s: sources[s].get("dataset_id") for s in SCENARIOS},
                     "dataset_names": {s: sources[s].get("name", s) for s in SCENARIOS},
-                    "dataset_fingerprints": {s: {key: sources[s][key] for key in ("npz_sha256", "json_sha256")}
+                    "dataset_fingerprints": {s: {key: sources[s][key] for key in ("npz_sha256", "json_sha256", 'benchmark_fingerprint') if key in sources[s]}
                                              for s in SCENARIOS},
                     "validation_by_scenario": {s: {key: metrics[s][key] for key in ("macro_f1", "accuracy")}
                                                for s in SCENARIOS},

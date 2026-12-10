@@ -101,32 +101,55 @@ def train_one_epoch(
     total_loss_sum = 0.0
     total_correct = 0
     total_samples = 0
+    use_amp = device.type == "cuda"
+    scaler = None
+    if use_amp:
+        scaler = getattr(optimizer, "_amp_scaler", None)
+        if scaler is None:
+            scaler = torch.amp.GradScaler("cuda")
+            setattr(optimizer, "_amp_scaler", scaler)
 
     for batch in dataloader:
-        x = batch["x"].to(device)
-        y = batch["y"].to(device)
+        x = batch["x"].to(device, non_blocking=use_amp)
+        y = batch["y"].to(device, non_blocking=use_amp)
         current_bs = x.shape[0]
 
-        optimizer.zero_grad()
-        logits = model(x)
-        loss = criterion(logits, y)
+        optimizer.zero_grad(set_to_none=True)
+        micro = 128 if use_amp and getattr(model, "architecture", "") == "se_rescnn1d" else current_bs
+        pieces, losses = [], []
+        for start in range(0, current_bs, micro):
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                logits_piece = model(x[start : start + micro])
+                chunk_loss = criterion(logits_piece.float(), y[start : start + micro]) * len(logits_piece) / current_bs
+            if not torch.isfinite(chunk_loss):
+                raise FloatingPointError("Non-finite training loss")
+            if use_amp and scaler is not None:
+                scaler.scale(chunk_loss).backward()
+            else:
+                chunk_loss.backward()
+            pieces.append(logits_piece.detach())
+            losses.append(chunk_loss.detach())
+        logits = torch.cat(pieces)
+        loss = torch.stack(losses).sum()
 
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"Training loss exploded or became non-finite: {loss.item()}")
-
-        loss.backward()
-
-        # Check gradients
-        for name, param in model.named_parameters():
-            if param.grad is not None and not torch.all(torch.isfinite(param.grad)):
-                raise FloatingPointError(f"Gradient of parameter '{name}' contains NaN or Inf")
-
-        optimizer.step()
+        if use_amp and scaler is not None:
+            scaler.unscale_(optimizer)
+            if getattr(model, "architecture", "") == "se_rescnn1d":
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            max_norm = 1.0 if getattr(model, "architecture", "") == "se_rescnn1d" else float("inf")
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+            if not torch.isfinite(grad_norm):
+                raise FloatingPointError("Gradient contains NaN or Inf")
+            optimizer.step()
 
         preds = torch.argmax(logits, dim=-1)
         total_correct += int(torch.sum(preds == y).item())
         total_loss_sum += float(loss.item()) * current_bs
         total_samples += current_bs
+        del batch, x, y, logits, loss, pieces, losses, logits_piece, chunk_loss, preds
 
     if total_samples == 0:
         raise ValueError("Training dataloader contains no samples")
@@ -158,14 +181,15 @@ def _validation_metrics(model, dataloader, criterion, device, class_count=None):
     total_samples = 0
     confusion = torch.zeros((class_count, class_count), dtype=torch.long, device=device) if class_count else None
 
-    with torch.no_grad():
+    use_amp = device.type == "cuda"
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
         for batch in dataloader:
-            x = batch["x"].to(device)
-            y = batch["y"].to(device)
+            x = batch["x"].to(device, non_blocking=use_amp)
+            y = batch["y"].to(device, non_blocking=use_amp)
             current_bs = x.shape[0]
 
             logits = model(x)
-            loss = criterion(logits, y)
+            loss = criterion(logits.float(), y)
 
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Validation loss is non-finite: {loss.item()}")
@@ -195,10 +219,29 @@ def _scenario_stream(
     generator: Optional[torch.Generator] = None,
 ):
     """Yield `rounds` shuffled batches, cycling smaller datasets with uniform batch size."""
+    ds = loader.dataset
+    if isinstance(ds, OFDMDataset) and loader.num_workers == 0 and loader.batch_size:
+        n = len(ds)
+        bs = min(int(loader.batch_size), n)
+        if len(loader) >= rounds:
+            perm = torch.randperm(n, generator=generator)
+            for start in range(0, n, bs):
+                sel = perm[start : start + bs]
+                yield {"x": ds.tensors[sel], "y": ds.labels[sel]}
+            return
+        needed = rounds * bs
+        perms, total = [], 0
+        while total < needed:
+            perms.append(torch.randperm(n, generator=generator))
+            total += n
+        indices = torch.cat(perms)[:needed]
+        for idx in range(rounds):
+            sel = indices[idx * bs : (idx + 1) * bs]
+            yield {"x": ds.tensors[sel], "y": ds.labels[sel]}
+        return
     if len(loader) >= rounds or not loader.batch_size:
         yield from loader
         return
-    ds = loader.dataset
     n = len(ds)
     bs = min(int(loader.batch_size), n)
     needed = rounds * bs
@@ -237,12 +280,14 @@ def train_single_branch(
     progress_callback: Optional[Callable[[Dict[str, Any]], bool]] = None,
     *,
     scenario_splits: Optional[Dict[str, Tuple[OFDMDataset, OFDMDataset]]] = None,
+    dynamic_stream=None,
+    persistent_dir=None,
 ) -> Dict[str, Any]:
     """Train one branch; callback False cancels after saving the best completed epoch."""
     config.validate()
     if branch not in {"A", "B", "C"}:
         raise ValueError(f"Invalid branch: {branch}")
-    if len(train_ds) == 0 or len(val_ds) == 0:
+    if (len(train_ds) == 0 and not dynamic_stream) or len(val_ds) == 0:
         raise ValueError("Training and validation datasets must both contain samples")
     if train_ds.branch != branch:
         raise ValueError(f"Training dataset branch {train_ds.branch} does not match {branch}")
@@ -263,17 +308,18 @@ def train_single_branch(
     gen = set_seed(seed)
 
     splits = scenario_splits or {"default": (train_ds, val_ds)}
-    train_loaders = {
+    train_loaders = {} if dynamic_stream else {
         name: create_dataloader(training, batch_size=config.batch_size, shuffle=True,
                                 generator=gen, num_workers=config.num_workers)
         for name, (training, _) in splits.items()
     }
+    val_bs = min(config.batch_size, 128) if (device.type == 'cuda' and metadata_info.get('architecture') == 'se_rescnn1d') else config.batch_size
     val_loaders = {
-        name: create_dataloader(validation, batch_size=config.batch_size, shuffle=False,
+        name: create_dataloader(validation, batch_size=val_bs, shuffle=False,
                                 num_workers=config.num_workers)
         for name, (_, validation) in splits.items()
     }
-    batches_per_scenario = max(map(len, train_loaders.values()))
+    batches_per_scenario = max(map(len, train_loaders.values()), default=0)
     native_batches_per_scenario = {name: len(loader) for name, loader in train_loaders.items()}
 
     # 2. Instantiate model and load the exact shared initial state
@@ -287,15 +333,24 @@ def train_single_branch(
         conv2_kernel=config.conv2_kernel,
         fc1_units=config.fc1_units,
         dropout_rate=config.dropout_rate,
+        architecture=metadata_info.get('architecture', 'multiscale_rescnn1d'),
     )
     model.load_state_dict(copy.deepcopy(initial_state_dict))
     model = model.to(device)
 
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(
+    train_criterion = nn.CrossEntropyLoss(label_smoothing=0.05) if dynamic_stream else nn.CrossEntropyLoss()
+    val_criterion = nn.CrossEntropyLoss()
+    optimizer = (optim.AdamW if dynamic_stream else optim.Adam)(
         model.parameters(),
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
+    )
+    scheduler = (
+        optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=config.max_epochs, eta_min=config.learning_rate * 0.01
+        )
+        if config.max_epochs > 1
+        else None
     )
 
     history: List[Dict[str, Any]] = []
@@ -308,20 +363,70 @@ def train_single_branch(
     epochs_no_improve = 0
     stopping_rank = (float("-inf"), float("-inf"))
     status = "success"
+    previous = None
+    start_epoch = 1
+    initial_epochs = 0
+    if persistent_dir is not None:
+        from Cnn.ram_state import load_branch, atomic_save, epoch_payload
+        previous = load_branch(Path(persistent_dir).parent, branch)
+        if previous:
+            model.load_state_dict(previous['state_dict'])
+            if previous.get('optimizer_state_dict') and previous.get('optimizer_name') == 'AdamW':
+                optimizer.load_state_dict(previous['optimizer_state_dict'])
+                for group in optimizer.param_groups:
+                    group['lr'] = config.learning_rate
+            history = list(previous.get('history', []))
+            best_rank = tuple(previous.get('best_rank',best_rank))
+            best_epoch = previous.get('best_epoch',0)
+            best_val_loss, best_val_acc = previous.get('best_val_loss',float('inf')), previous.get('best_val_acc',0.)
+            best_scenario_metrics = previous.get('best_validation_by_scenario',{})
+            best_model_state = previous.get('best_state_dict') or previous['state_dict']
+            initial_epochs = previous.get('total_epochs',len(history))
+            start_epoch = max(initial_epochs+1,previous.get('next_epoch',1))
+            dynamic_stream.total = previous.get('total_frames_seen',0)
+            if best_epoch>0 and not (Path(persistent_dir)/'best.pt').exists():
+                atomic_save({**previous,'state_dict':best_model_state},Path(persistent_dir)/'best.pt')
+        def save_persistent(epoch, next_epoch, improved=False):
+            atomic_save({'next_epoch':next_epoch},Path(persistent_dir)/'stream_cursor.json',json_file=True)
+            payload = epoch_payload(model,branch,seed,metadata_info,dynamic_stream,history,optimizer,
+                best_model_state,best_rank,best_epoch,best_val_loss,best_val_acc,best_scenario_metrics,epoch,next_epoch)
+            if improved:
+                best_payload = {**payload,'state_dict':best_model_state}
+                atomic_save(best_payload,Path(persistent_dir)/'best.pt')
+                report_path=Path(persistent_dir).parent/'scenario_evaluation.json'
+                if report_path.exists():
+                    report=json.loads(report_path.read_text(encoding='utf-8'))
+                    report['results']=[r for r in report.get('results',[]) if r['branch']!=branch]
+                    atomic_save(report,report_path,json_file=True)
+            atomic_save(payload,Path(persistent_dir)/'latest.pt')
+            atomic_save(history,Path(persistent_dir)/'history.json',json_file=True)
 
     print(f"--- Training Branch {branch} (Seed {seed}) on {device} ---")
     print(f"Train samples: {len(train_ds)}, Val samples: {len(val_ds)}, Classes: {class_names}")
 
     start_time = time.time()
 
-    for epoch in range(1, config.max_epochs + 1):
+    for epoch in range(start_epoch, start_epoch + config.max_epochs):
+        if persistent_dir is not None and (previous is not None or history):
+            # Reserve the stream epoch before generating data; interrupted epochs are never replayed.
+            atomic_save({'next_epoch': epoch + 1}, Path(persistent_dir) / 'stream_cursor.json', json_file=True)
         t0 = time.time()
-        batches = _balanced_batches(train_loaders, gen) if scenario_splits else train_loaders["default"]
-        train_loss, train_acc = train_one_epoch(model, batches, criterion, optimizer, device)
+        batches = dynamic_stream.batches(epoch) if dynamic_stream else (_balanced_batches(train_loaders, gen) if scenario_splits else train_loaders["default"])
+        try:
+            train_loss, train_acc = train_one_epoch(model, batches, train_criterion, optimizer, device)
+        except RuntimeError as exc:
+            if dynamic_stream and 'cancelled' in str(exc).lower() and history:
+                status = 'cancelled'
+                if persistent_dir is not None:
+                    prev_state = load_branch(Path(persistent_dir).parent, branch)
+                    if prev_state:
+                        dynamic_stream.total = prev_state['total_frames_seen']
+                break
+            raise
         scenario_metrics = {}
         if scenario_splits:
             scenario_metrics = {
-                name: _validation_metrics(model, loader, criterion, device, K)
+                name: _validation_metrics(model, loader, val_criterion, device, K)
                 for name, loader in val_loaders.items()
             }
             val_loss = sum(m["loss"] for m in scenario_metrics.values()) / len(scenario_metrics)
@@ -329,7 +434,7 @@ def train_single_branch(
             scores = [m["macro_f1"] for m in scenario_metrics.values()]
             rank = (min(scores), sum(scores) / len(scores))
         else:
-            val_loss, val_acc = evaluate_split(model, val_loaders["default"], criterion, device)
+            val_loss, val_acc = evaluate_split(model, val_loaders["default"], val_criterion, device)
             rank = (-val_loss, 0.0)
         epoch_dur = time.time() - t0
 
@@ -342,12 +447,15 @@ def train_single_branch(
             "lr": float(optimizer.param_groups[0]["lr"]),
             "time_sec": epoch_dur,
         }
+        if dynamic_stream:
+            rec.update(total_generated_frames=dynamic_stream.total, cumulative_train_frames=dynamic_stream.total,
+                       peak_vram_mb=(torch.cuda.max_memory_allocated(device) / 1024**2 if device.type == 'cuda' else 0.0))
         if scenario_splits:
             rec.update(val_macro_f1_worst=rank[0], val_macro_f1_mean=rank[1])
             for name, metrics in scenario_metrics.items():
                 rec.update({f"{name}_val_{key}": value for key, value in metrics.items()})
-                rec[f"{name}_train_batches"] = batches_per_scenario
-                rec[f"{name}_native_batches"] = native_batches_per_scenario[name]
+                rec[f"{name}_train_batches"] = 0 if dynamic_stream else batches_per_scenario
+                rec[f"{name}_native_batches"] = 0 if dynamic_stream else native_batches_per_scenario[name]
 
         print(
             f"  Epoch {epoch:02d}/{config.max_epochs:02d} [{epoch_dur:.2f}s] - "
@@ -382,6 +490,10 @@ def train_single_branch(
         if scenario_splits:
             rec["best_epoch"] = best_epoch
         history.append(rec)
+        if scheduler is not None and getattr(optimizer, "_opt_called", False):
+            scheduler.step()
+        if persistent_dir is not None:
+            save_persistent(len(history), epoch + 1, improved)
 
         # Account for the completed epoch before honoring cancellation, including
         # its best weights. Cancellation takes precedence over early stopping.
@@ -390,6 +502,7 @@ def train_single_branch(
             cb_payload["branch"] = branch
             cb_payload["seed"] = seed
             cb_payload["max_epochs"] = config.max_epochs
+            cb_payload['session_epoch'] = epoch-start_epoch+1
             if progress_callback(cb_payload) is False:
                 status = "cancelled"
                 print(f"  [CANCELLED] Stop requested by caller at epoch {epoch}.")
@@ -411,13 +524,15 @@ def train_single_branch(
     checkpoint_payload = {
         "state_dict": best_model_state,
         "model_config": {
+            "architecture": model.architecture,
             "num_classes": K,
             "in_channels": 2,
-            "conv1_channels": config.conv1_channels,
+            "moment_version": getattr(model, "moment_version", "absolute"),
+            "conv1_channels": model.conv1_channels,
             "conv1_kernel": config.conv1_kernel,
-            "conv2_channels": config.conv2_channels,
+            "conv2_channels": model.conv2_channels,
             "conv2_kernel": config.conv2_kernel,
-            "fc1_units": config.fc1_units,
+            "fc1_units": model.fc1_units,
             "dropout_rate": config.dropout_rate,
         },
         "class_mapping": class_names,
@@ -449,11 +564,21 @@ def train_single_branch(
             "best_val_macro_f1_worst": best_rank[0],
             "best_val_macro_f1_mean": best_rank[1],
             "best_validation_by_scenario": best_scenario_metrics,
-            "train_batches_per_scenario": {name: batches_per_scenario for name in splits},
-            "native_batches_per_scenario": native_batches_per_scenario,
+            "train_batches_per_scenario": {name: 0 if dynamic_stream else batches_per_scenario for name in splits},
+            "native_batches_per_scenario": {name: 0 for name in splits} if dynamic_stream else native_batches_per_scenario,
         }
         checkpoint_payload.update(scenario_summary)
-    torch.save(checkpoint_payload, branch_dir / "best.pt")
+    if dynamic_stream:
+        extra = {'training_mode': 'dynamic', 'architecture': model.architecture,
+                 'dynamic_stream_manifest': dynamic_stream.manifest,
+                 'total_generated_frames': dynamic_stream.total,
+                 'cumulative_train_frames': dynamic_stream.total,
+                 'peak_vram_mb': max(r['peak_vram_mb'] for r in history)}
+        checkpoint_payload.update(extra)
+        scenario_summary.update(extra)
+    checkpoint_path = Path(persistent_dir)/'best.pt' if persistent_dir is not None else branch_dir/'best.pt'
+    if persistent_dir is None:
+        torch.save(checkpoint_payload, checkpoint_path)
 
     # 4. Save history files
     history_json_path = branch_dir / "history.json"
@@ -487,6 +612,8 @@ def train_single_branch(
     }
     with open(branch_dir / "run_metadata.json", "w", encoding="utf-8") as f:
         json.dump(run_meta, f, indent=2)
+    if persistent_dir is not None:
+        atomic_save(run_meta,Path(persistent_dir)/'run_metadata.json',json_file=True)
 
     return {
         "status": status,
@@ -497,7 +624,7 @@ def train_single_branch(
         "best_val_acc": best_val_acc,
         "total_epochs": len(history),
         "training_time_sec": total_training_time,
-        "checkpoint_path": str(branch_dir / "best.pt"),
+        "checkpoint_path": str(checkpoint_path),
         **scenario_summary,
     }
 
@@ -580,6 +707,7 @@ def train_pipeline(
         # Generate initial state dict once per seed using base model
         _ = set_seed(seed)
         base_init_model = CNN1D(
+            architecture="multiscale_rescnn1d",
             num_classes=K,
             in_channels=2,
             conv1_channels=config.conv1_channels,

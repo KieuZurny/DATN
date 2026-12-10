@@ -86,7 +86,7 @@ def train_scenarios(data_paths, config: TrainConfig, output_dir, *, dataset_ids=
             datasets[scenario] = (train, validation)
         for seed in config.training_seeds:
             set_seed(seed)
-            initial = CNN1D(num_classes=len(class_names), **model_options).state_dict()
+            initial = CNN1D(num_classes=len(class_names), architecture="multiscale_rescnn1d", **model_options).state_dict()
             result = train_single_branch(
                 branch, seed, config, *datasets["TH1"], class_names, initial,
                 directory, device, metadata, progress_callback, scenario_splits=datasets,
@@ -106,6 +106,9 @@ def evaluate_scenarios(run_dir, *, output_dir=None, device="auto", progress_call
     run_dir = resolve_project_path(run_dir)
     directory = resolve_project_path(output_dir) if output_dir is not None else run_dir
     manifest = json.loads((run_dir / "scenario_manifest.json").read_text(encoding="utf-8"))
+    if manifest.get('storage') == 'ram':
+        from Cnn.ram_benchmark import evaluate_ram_run
+        return evaluate_ram_run(run_dir, output_dir=directory, device=device, progress_callback=progress_callback)
     sources = manifest["scenario_datasets"]
     checkpoints = sorted(run_dir.glob("branch_*/seed_*/best.pt"))
     if not checkpoints:

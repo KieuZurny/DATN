@@ -14,11 +14,6 @@ const COLORS = { A: '#2563eb', B: '#ea580c', C: '#7c3aed' };
 const DESCRIPTION = { A: 'Sau bỏ CP · miền thời gian', B: 'Sau FFT · trước cân bằng', C: 'Sau LS/ZF · miền tần số' };
 const format = (value: number | null) => value === null ? '—' : Number(value.toPrecision(4)).toLocaleString('vi-VN');
 
-const CARD_TITLE: Record<string, string> = {
-  conv1: 'Conv1D #1 (k=7)',
-  conv2: 'Conv1D #2 (k=5)',
-  pool: 'AvgPool → Flatten',
-};
 
 function Network({layers, step, onSelect, color, id, animate, classNames}: {layers: ActivationLayer[]; step: number; onSelect: (step: number) => void; color: string; id: string; animate: boolean; classNames: string[]}) {
   const columns = layers.map((layer, i) => ({x: 82 + i * 150, layer}));
@@ -51,11 +46,11 @@ function Network({layers, step, onSelect, color, id, animate, classNames}: {laye
           ? (totalUnits > layer.values.length ? `${layer.values.length}/${totalUnits} kênh` : 'Kích hoạt thật')
           : (totalUnits > 3 ? `Đại diện ${totalUnits} kênh` : `Đủ ${totalUnits} nút`);
         return <g key={layer.key} className="cnn-flow-layer" role="button" tabIndex={0}
-          aria-label={`${i + 1}. ${CARD_TITLE[layer.key] || layer.title}, ${layer.shape.join(' × ')}`} aria-pressed={i === step}
+          aria-label={`${i + 1}. ${layer.title}, ${layer.shape.join(' × ')}`} aria-pressed={i === step}
           onClick={() => onSelect(i)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(i); } }}>
           <rect x={x-62} y="15" width="124" height="264" rx="14" fill={i === step ? color : '#f8fafc'} fillOpacity={i === step ? 0.08 : 1} stroke={i === step ? color : '#e2e8f0'} strokeWidth={i === step ? 2 : 1}/>
           <text x={x} y="40" textAnchor="middle" fill="#64748b" fontSize="11">BƯỚC {i+1}</text>
-          <text x={x} y="62" textAnchor="middle" fill="#0f172a" fontSize="11.2" fontWeight="600">{CARD_TITLE[layer.key] || layer.title}</text>
+          <text x={x} y="62" textAnchor="middle" fill="#0f172a" fontSize="11.2" fontWeight="600">{layer.title}</text>
           {Array.from({length: nodeCount}, (_, j) => <circle key={j} cx={nodeX} cy={nodeY(j)} r={radius}
             fill={i <= step && hasValues ? color : '#e2e8f0'}
             fillOpacity={i <= step && hasValues ? 0.2 + 0.8 * (layer.channel_strengths[j] || 0) / peak : 1}
@@ -151,6 +146,7 @@ export function CnnFlowView({datasets, runs, experiment}: {
   const [datasetId,setDatasetId] = useState(datasets[0]?.dataset_id || '');
   const [simDatasetId,setSimDatasetId] = useState('');
   const [frameId,setFrameId] = useState(experiment?.input?.frameId ?? 1);
+  const [frameOverrides,setFrameOverrides]=useState<{num_payload_symbols?:number;cp_length?:number;num_taps?:number}>({});
   const [modulation,setModulation] = useState(experiment?.input?.modulation ?? '16QAM');
   const [channel,setChannel] = useState(experiment?.input?.channel ?? 'rayleigh');
   const [snr,setSnr] = useState(experiment?.input?.snr ?? 15);
@@ -198,7 +194,7 @@ export function CnnFlowView({datasets, runs, experiment}: {
   const scenarioSource = experiment ? experiment.dataset : datasets.find(d=>d.dataset_id === simDatasetId);
   const possibleChannels = Object.keys(scenarioSource?.summary.channel_counts || {});
   const effectiveChannel = possibleChannels.length && !possibleChannels.includes(channel) ? possibleChannels[0] : channel;
-  const inputKey = JSON.stringify([mode, source, frameId, effectiveDatasetId, experiment?.scenario,
+  const inputKey = JSON.stringify([mode, source, frameId, frameOverrides, effectiveDatasetId, experiment?.scenario,
     source === 'simulate' ? [modulation, effectiveChannel, snr, seed] : null,
     mode === 'inference' ? [effectiveRunId, effectiveTrainingSeed, experiment?.branch] : null]);
   // Invalidate only controls used by the active request, including pending responses.
@@ -246,6 +242,7 @@ export function CnnFlowView({datasets, runs, experiment}: {
     const current=++requestId.current;
     setBusy(true);setError('');setResult(null);setPlaying(false);setStep(0);
     const request: ActivationTraceRequest = {mode,source_mode:source,dataset_id:effectiveDatasetId || undefined,
+      ...(source==='simulate'?frameOverrides:{}),
       frame_id:frameId,mod_type:modulation,channel_type:effectiveChannel,snr_db:snr,seed,
       run_id:mode==='inference'?effectiveRunId:undefined, training_seed:effectiveTrainingSeed,
       branch:experiment ? branch : 'ALL'};
@@ -283,7 +280,7 @@ export function CnnFlowView({datasets, runs, experiment}: {
     {presentation && <p className="cnn-flow-caption">Chế độ trình chiếu trong cửa sổ · nhấn Esc để thoát.</p>}
     <div className="cnn-flow-layout">
       <aside className="cnn-flow-panel cnn-flow-source"><h3>1. Đầu vào</h3>
-        {experiment && <>
+        {experiment?.dataset && <>
           <label className="form-label" htmlFor={`${markerId}-scenario`}>Kịch bản</label>
           <select id={`${markerId}-scenario`} className="form-select" value={experiment.scenario}
             onChange={e=>experiment.onScenarioChange(e.target.value as Scenario)}>
@@ -291,12 +288,12 @@ export function CnnFlowView({datasets, runs, experiment}: {
           </select>
           {experiment.dataset
             ? <p className="cnn-flow-caption">{experiment.dataset.name} · FFT {experiment.dataset.config.nfft} · CP {experiment.dataset.config.cp_length} · L={experiment.dataset.window_length}</p>
-            : <button type="button" className="btn btn-sm" onClick={()=>experiment.onGoTo('dataset')}>Chọn dataset ở Khu vực 1</button>}
+            : <p className="cnn-flow-caption">Sinh trực tiếp trong RAM; đổi Payload, CP và số tia ở phần mở rộng.</p>}
         </>}
         <label className="form-label" htmlFor={`${markerId}-mode`}>Chế độ</label>
         <select id={`${markerId}-mode`} className="form-select" value={mode} onChange={e=>setMode(e.target.value as typeof mode)}><option value="architecture">Xem kiến trúc · không cần checkpoint</option><option value="inference">Suy luận từ checkpoint thật</option></select>
         <label className="form-label" htmlFor={`${markerId}-source`}>Nguồn khung</label>
-        <select id={`${markerId}-source`} className="form-select" value={source} onChange={e=>setSource(e.target.value as typeof source)}><option value="simulate">Mô phỏng một khung mới</option><option value="dataset">Dataset đã đăng ký</option></select>
+        <select id={`${markerId}-source`} className="form-select" value={source} onChange={e=>setSource(e.target.value as typeof source)}><option value="simulate">Mô phỏng một khung mới</option>{(!experiment||experiment.dataset)&&<option value="dataset">Dataset đã đăng ký</option>}</select>
         {source==='dataset'?<>{!experiment && <><label className="form-label" htmlFor={`${markerId}-dataset`}>Dataset</label><select id={`${markerId}-dataset`} className="form-select" value={datasetId} onChange={e=>setDatasetId(e.target.value)}><option value="">Chọn bộ dữ liệu</option>{datasets.map(d=><option key={d.dataset_id} value={d.dataset_id}>{d.name}</option>)}</select></>}<label className="form-label" htmlFor={`${markerId}-frame`}>Frame ID</label><input id={`${markerId}-frame`} className="form-input" type="number" min="1" value={frameId} onChange={e=>setFrameId(Number(e.target.value))}/></>:<>
           {!experiment && datasets.length > 0 && <><label className="form-label" htmlFor={`${markerId}-sim-cfg`}>Cấu hình OFDM</label><select id={`${markerId}-sim-cfg`} className="form-select" value={simDatasetId} onChange={e=>setSimDatasetId(e.target.value)}><option value="">Baseline (FFT 64 · CP 16 · L=128)</option>{datasets.map(d=><option key={d.dataset_id} value={d.dataset_id}>{d.name}</option>)}</select></>}
           <div className="cnn-flow-form-row"><label>Điều chế<select className="form-select" value={modulation} onChange={e=>setModulation(e.target.value)}>{['QPSK','16QAM','64QAM'].map(m=><option key={m}>{m}</option>)}</select></label><label>Kênh<select className="form-select" value={effectiveChannel} onChange={e=>setChannel(e.target.value)}>{(possibleChannels.length ? possibleChannels : ['awgn','rayleigh']).map(name=><option key={name} value={name}>{name === 'awgn' ? 'AWGN' : 'Rayleigh'}</option>)}</select></label></div>
@@ -304,11 +301,14 @@ export function CnnFlowView({datasets, runs, experiment}: {
         </>}
         {mode==='inference'&&experiment&&<div className="cnn-flow-caption">
           {effectiveRunId ? <>Checkpoint nhánh {branch} · seed {effectiveTrainingSeed}</> : <>Chưa chọn checkpoint nhánh {branch}.</>}
-          <br /><button type="button" className="btn btn-sm" onClick={()=>experiment.onGoTo('train')}>Chọn lượt chạy ở Khu vực 2</button>
+          <br /><button type="button" className="btn btn-sm" onClick={()=>experiment.onGoTo('train')}>Chọn lượt chạy ở Khu vực 1</button>
         </div>}
         {mode==='inference'&&!experiment&&<><label className="form-label" htmlFor={`${markerId}-run`}>Lượt train</label><select id={`${markerId}-run`} className="form-select" value={runId} onChange={e=>setRunId(e.target.value)}><option value="">Chọn lượt train</option>{runs.map(r=><option key={r.run_id} value={r.run_id}>{r.title}</option>)}</select>
           <label className="form-label" htmlFor={`${markerId}-seed`}>Seed checkpoint</label><select id={`${markerId}-seed`} className="form-select" value={trainingSeed??''} disabled={loadingRun} onChange={e=>setTrainingSeed(e.target.value?Number(e.target.value):undefined)}><option value="">{loadingRun?'Đang đọc checkpoint…':'Chọn seed'}</option>{runDetail?.available_seeds.map(s=><option key={s}>{s}</option>)}</select>{!runs.length&&<p className="cnn-flow-caption">Chưa có lượt train. Bạn vẫn có thể xem kiến trúc baseline.</p>}{runError&&<p role="alert">{runError}</p>}</>}
-        <button className="btn btn-primary cnn-flow-compute" type="button" disabled={busy || ((experiment || source==='dataset') && !effectiveDatasetId) || (mode==='inference'&&(!effectiveRunId||effectiveTrainingSeed===undefined||loadingRun))} onClick={compute}>{busy?'Đang tính…':mode==='architecture'?'Xem kiến trúc và đầu vào':'Tính kết quả'}</button>
+        {source==='simulate'&&<details><summary>Độ dài khung và kênh mở rộng</summary>
+          {(['num_payload_symbols','cp_length','num_taps'] as const).map((key,i)=><label key={key}>{['Số ký hiệu payload','Độ dài CP','Số tap'][i]}<input className="form-input" type="number" min={key==='cp_length'?0:1} max={key==='num_taps'?16:32} value={frameOverrides[key]??scenarioSource?.config[key]??[2,16,8][i]} onChange={e=>setFrameOverrides({...frameOverrides,[key]:Number(e.target.value)})}/></label>)}
+        </details>}
+        <button className="btn btn-primary cnn-flow-compute" type="button" disabled={busy || (source==='dataset' && !effectiveDatasetId) || (mode==='inference'&&(!effectiveRunId||effectiveTrainingSeed===undefined||loadingRun))} onClick={compute}>{busy?'Đang tính…':mode==='architecture'?'Xem kiến trúc và đầu vào':'Tính kết quả'}</button>
         <div className="cnn-flow-branches" role="group" aria-label="Nhánh tín hiệu">{BRANCHES.map(b=><button type="button" key={b} aria-pressed={branch===b} style={{color:COLORS[b],borderColor:branch===b?COLORS[b]:undefined}} onClick={()=>setBranch(b)}>Nhánh {b}</button>)}</div>
         <p className="cnn-flow-caption">{DESCRIPTION[branch]}</p>
         {input&&<PlotView title={branch==='A'?'Dạng sóng I/Q sau chuẩn hóa':'Chòm sao I/Q sau chuẩn hóa'} height={245} data={branch==='A'?['i','q'].map((key,index)=>({type:'scatter',mode:'lines',x:input.positions,y:input[key as 'i'],name:key.toUpperCase(),line:{color:index?'#d97706':color}})):[{type:'scatter',mode:'markers',x:input.i,y:input.q,marker:{size:5,color},name:`Nhánh ${branch}`}]} layout={branch==='A'?{xaxis:{title:'Chỉ số mẫu'},yaxis:{title:'Biên độ'}}:{xaxis:{title:'I'},yaxis:{title:'Q',scaleanchor:'x',scaleratio:1}}}/>}

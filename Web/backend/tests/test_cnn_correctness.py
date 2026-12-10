@@ -213,7 +213,7 @@ def test_custom_norm_epsilon_and_m4_window_roundtrip_in_web(tmp_path, monkeypatc
         assert sim_res["frame_info"]["window_length"] == 256
         assert sim_res["cnn_receiver"]["predicted_modulation"] in CLASSES
 
-        with pytest.raises(ValueError, match="cửa sổ"):
+        with pytest.raises(ValueError, match="RMS"):
             service.run_receiver_comparison({
                 "source_mode": "dataset",
                 "dataset_id": bundle_m2["dataset_id"],

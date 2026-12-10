@@ -50,7 +50,7 @@ def bundle_path(tmp_path):
 
 
 def checkpoint_payload(data_path):
-    model = CNN1D(num_classes=3, conv1_channels=2, conv2_channels=3, fc1_units=4)
+    model = CNN1D(architecture="multiscale_rescnn1d", num_classes=3, conv1_channels=2, conv2_channels=3, fc1_units=4)
     return {
         "state_dict": model.state_dict(),
         "model_config": {
@@ -137,7 +137,7 @@ def test_checkpoint_save_and_load_exactness(tmp_path, bundle_path):
     payload["library_versions"] = {"torch": torch.__version__}
     path = write_checkpoint(tmp_path, payload)
     loaded, _ = load_model_checkpoint(path, torch.device("cpu"))
-    reference = CNN1D(num_classes=3, conv1_channels=2, conv2_channels=3, fc1_units=4)
+    reference = CNN1D(architecture="multiscale_rescnn1d", num_classes=3, conv1_channels=2, conv2_channels=3, fc1_units=4)
     reference.load_state_dict(payload["state_dict"])
     reference.eval()
     x = torch.randn(2, 2, 128)

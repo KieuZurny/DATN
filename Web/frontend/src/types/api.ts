@@ -71,6 +71,8 @@ export interface SavedConfigPreset {
 }
 
 export interface EnvironmentInfo {
+  gpu_available?: boolean;
+  device_name?: string;
   python_version: string;
   platform: string;
   numpy_version: string;
@@ -527,6 +529,10 @@ export interface RunComparisonResponse {
 }
 
 export interface CNNBestRun {
+  storage?: string;
+  training_mode?: 'dynamic' | 'dataset';
+  peak_vram_mb?: number;
+  total_generated_frames?: number;
   run_id: string;
   branch: 'A' | 'B' | 'C';
   training_seed: number;
@@ -534,7 +540,7 @@ export interface CNNBestRun {
   checkpoint_path: string;
   scenario_dataset_ids: Record<'TH1' | 'TH2' | 'TH5', string | null>;
   dataset_names: Record<'TH1' | 'TH2' | 'TH5', string>;
-  dataset_fingerprints: Record<string, { npz_sha256: string; json_sha256: string }>;
+  dataset_fingerprints: Record<string, { npz_sha256?: string; json_sha256?: string; benchmark_fingerprint?:string }>;
   validation_by_scenario: Record<'TH1' | 'TH2' | 'TH5', { macro_f1: number; accuracy: number }>;
   worst_macro_f1: number;
   mean_macro_f1: number;
@@ -549,6 +555,13 @@ export interface CNNRunList {
 }
 
 export interface CNNRunSummary {
+  storage?: string;
+  benchmark_protocol?: RAMBenchmarkProtocol | null;
+  training_mode?: 'dynamic' | 'dataset';
+  architecture?: string;
+  total_generated_frames?: number;
+  peak_vram_mb?: number;
+  dynamic_stream_manifest?: DynamicTrainConfig;
   run_id: string;
   folder_name?: string;
   title: string;
@@ -597,6 +610,8 @@ export interface CNNBranchLatency {
 }
 
 export interface CNNBranchDetail {
+  total_generated_frames?:number;
+  peak_vram_mb?:number;
   branch: string;
   seed: number;
   history: Array<{
@@ -638,6 +653,13 @@ export interface CNNBranchDetail {
 }
 
 export interface CNNRunDetail {
+  storage?: string;
+  benchmark_protocol?: RAMBenchmarkProtocol | null;
+  training_mode?: 'dynamic' | 'dataset';
+  architecture?: string;
+  total_generated_frames?: number;
+  peak_vram_mb?: number;
+  dynamic_stream_manifest?: DynamicTrainConfig;
   available_seeds: number[];
   training_seed: number | null;
   dataset_id: string | null;
@@ -691,6 +713,9 @@ export interface CNNScenarioResult {
 }
 
 export interface CNNReceiverCompareRequest {
+  num_payload_symbols?:number;
+  cp_length?:number;
+  num_taps?:number;
   training_seed?: number;
   source_mode: 'dataset' | 'simulate';
   dataset_id?: string | null;
@@ -749,4 +774,48 @@ export interface CNNReceiverCompareResponse {
     note: string;
   };
   scientific_conclusion: string;
+}
+
+export interface DynamicTrainConfig {
+ samples_per_epoch:number; batch_size:number; snr_min_db:number; snr_max_db:number;
+ payload_symbols_choices:number[]; cp_choices:number[]; min_taps:number; max_taps:number;
+}
+export interface RAMBenchmarkProtocol {
+ train_seed:number; val_seed:number; test_seed:number; val_samples:number; test_samples:number;
+ storage:string; waveform_disk_bytes:number; generator_version:number;
+}
+export interface RAMActiveState {
+ branches:Record<'A'|'B'|'C',{has_weights:boolean;total_epochs:number;total_frames_seen:number;best_epoch:number|null;best_macro_f1:number|null}>;
+ protocol:{train_seed:number;val_seed:number;test_seed:number;val_samples:number;test_samples:number}|null;
+}
+export interface CNNLiveTestRequest {
+ selections:CNNArbitraryEvalRequest['selections']; eval_seed:number; num_payload_symbols:number;
+ cp_length:number; channel_type:'awgn'|'rayleigh'|'both'; num_taps:number; pdp:'uniform'|'exponential';
+ snr_mode:'single'|'sweep'; snr_db:number; snr_min_db:number; snr_max_db:number; snr_step_db:number;
+ total_frames:number; preview_mod_type:'QPSK'|'16QAM'|'64QAM'; preview_snr_db?:number;
+}
+export interface CNNVisualSample {
+ frame_index:number; modulation:string; snr_db:number; channel_type:string; window_length:number;
+ positions:number[]; sampled:boolean; A:{i:number[];q:number[]}; B:{i:number[];q:number[]}; C:{i:number[];q:number[]};
+ reference_constellation:{i:number[];q:number[]}; reference_constellation_B?:{i:number[];q:number[]}; true_bit_count?:number;
+ traditional_receiver:{assumed_modulation:string;ber:number|null;note:string};
+ branch_predictions:Record<string,{predicted_modulation:string;probabilities:Record<string,number>;ber:number|null;ber_note:string}>;
+}
+export interface CNNLiveTestResponse {
+ config_summary:{source?:string;dataset_name?:string;split?:string;window_length:number;cp_length:number;num_taps:number;has_isi:boolean;total_frames:number;eval_seed:number;snr_list:number[];waveform_disk_bytes:number};
+ branch_metrics:Record<string,CNNTestBranchMetrics>;
+ visual_sample:CNNVisualSample; visual_samples:Record<string,CNNVisualSample>; elapsed_ms:number;generation_ms:number;device:string;
+}
+export type CNNTestBranchMetrics=CNNArbitraryEvalResponse['results'][number]&{confusion_matrix_raw:number[][];confusion_matrix_norm:number[][];
+ per_channel_metrics?:Record<string,Omit<CNNTestBranchMetrics,'per_channel_metrics'>>};
+export interface CNNArbitraryEvalRequest {
+ selections:Array<{run_id:string; branch:'A'|'B'|'C'; training_seed:number}>;
+ num_payload_symbols:number; cp_length:number; num_taps:number; pdp:'uniform'|'exponential';
+ channel_mode:'awgn'|'rayleigh'|'mixed'; snr_values:number[]; total_frames:number; eval_seed:number;
+}
+export interface CNNArbitraryEvalResponse {
+ config:CNNArbitraryEvalRequest; has_isi:boolean; window_length:number; total_frames:number;
+ generation_ms:number; device:string; snr_reference:string;
+ results:Array<{branch:string; accuracy:number; macro_f1:number; inference_ms:number; class_names:string[];
+ confusion_matrix:number[][]; per_class:Record<string,PerClassMetric>; per_snr:Record<string,{accuracy:number;count:number}>}>;
 }

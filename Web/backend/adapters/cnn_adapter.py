@@ -154,6 +154,7 @@ class PyTorchTrainerAdapter(TrainerAdapter):
         # 5. Shared initial weights per seed for fair branch comparison
         _ = set_seed(train_config.seed)
         base_model = CNN1D(
+            architecture="multiscale_rescnn1d",
             num_classes=K,
             in_channels=2,
             conv1_channels=cnn_cfg.conv1_channels,

@@ -123,11 +123,21 @@ class JobManager:
                 f"Loại job '{job_type}' không hợp lệ. Các loại được hỗ trợ: {sorted(SUPPORTED_JOB_TYPES)}"
             )
 
+        if job_type == 'cnn_train' and 'training_mode' not in request_payload and not any(
+            key in request_payload for key in ('dataset_id', 'data_path', 'scenario_dataset_ids')
+        ):
+            request_payload = {**request_payload, 'training_mode':'dynamic'}
+        if job_type == 'cnn_train' and request_payload.get('training_mode') == 'dynamic':
+            from Cnn.ram_benchmark import request_config
+            request_config(request_payload)
+
         # Pre-validate config if job requires OFDMConfig
         raw_cfg = request_payload.get("config")
         cfg_obj = None
         if job_type in {"single_frame", "snr_sweep", "dataset_generate"}:
-            ok, cfg_obj, _, errs = validate_and_derive_config(raw_cfg or {})
+            from Web.backend.services.test_npz_generator import validate_test_npz_config
+            validator = validate_test_npz_config if job_type == 'dataset_generate' and request_payload.get('test_generator') else validate_and_derive_config
+            ok, cfg_obj, _, errs = validator(raw_cfg or {})
             if not ok or cfg_obj is None:
                 first_err = errs[0] if errs else {"field": "config", "reason": "Cấu hình không hợp lệ"}
                 raise ValueError(f"Lỗi cấu hình tại '{first_err['field']}': {first_err['reason']}")
@@ -289,7 +299,7 @@ class JobManager:
                     "duration_sec": duration,
                 },
             )
-            if job_type == "cnn_train" and req.get("scenario_dataset_ids"):
+            if job_type == "cnn_train" and (req.get("scenario_dataset_ids") or req.get('training_mode') == 'dynamic'):
                 from Web.backend.services.cnn_records import refresh_best_cnn_runs
                 refresh_best_cnn_runs()
             update_job(
@@ -586,7 +596,9 @@ class JobManager:
         )
 
     def _run_dataset_generate_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
-        _, cfg_obj, _, _ = validate_and_derive_config(req.get("config", {}))
+        from Web.backend.services.test_npz_generator import validate_test_npz_config
+        validator = validate_test_npz_config if req.get('test_generator') else validate_and_derive_config
+        _, cfg_obj, _, _ = validator(req.get("config", {}))
         assert cfg_obj is not None
         dataset_name = req.get("dataset_name", "ofdm_dataset")
         num_frames = int(req.get("num_frames_per_condition", 10))
@@ -697,6 +709,9 @@ class JobManager:
         )
 
     def _run_cnn_train_job(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
+        if req.get('training_mode') == 'dynamic':
+            self._run_cnn_ram_training(job_id, run_id, req)
+            return
         if "scenario_dataset_ids" in req:
             self._run_cnn_scenario_training(job_id, run_id, req)
             return
@@ -884,11 +899,51 @@ class JobManager:
             },
         )
 
+    def _run_cnn_ram_training(self, job_id, run_id, req):
+        from Cnn.ram_benchmark import request_config, _train_ram
+        from Cnn.ram_state import active_lock
+        from Cnn.config import TrainConfig
+        dynamic, benchmark = request_config(req)
+        branch = req.get('branch', 'ALL')
+        if branch not in {'A', 'B', 'C', 'ALL'}:
+            raise ValueError('Chọn nhánh A, B, C hoặc ALL')
+        branches = list('ABC') if branch == 'ALL' else [branch]
+        cfg = TrainConfig(branches=branches, training_seeds=[benchmark.train_seed],
+            max_epochs=req.get('epochs',40), batch_size=dynamic.batch_size,
+            learning_rate=req.get('learning_rate',.001), weight_decay=1e-4,
+            patience=req.get('early_stopping_patience',12), device=req.get('device','auto'))
+        output = get_cnn_runs_dir()/run_id
+        def progress(info):
+            if self.is_cancel_requested(job_id): return False
+            index = branches.index(info['branch'])
+            values = ' · '.join(f"G{i+1}: {info[f'{alias}_val_macro_f1']:.1%}" for i,alias in enumerate(['TH1','TH2','TH5']))
+            update_job(job_id, {'current_step':f"Nhánh {info['branch']} ({index+1}/{len(branches)}) · Epoch {info['epoch']} (+{info.get('session_epoch',info['epoch'])}/{cfg.max_epochs}) · "
+                f"Đã sinh & học {info['cumulative_train_frames']:,} khung (0 MB dữ liệu sóng trên đĩa · Tensor GPU {info['peak_vram_mb']:.1f} MiB) · "
+                f"{values} · Thấp nhất: {info['val_macro_f1_worst']:.1%} (Best: ep {info['best_epoch']})",
+                'completed_units':index*cfg.max_epochs+info.get('session_epoch',info['epoch']), 'total_units':len(branches)*cfg.max_epochs,
+                'progress_ratio':.9*(index*cfg.max_epochs+info.get('session_epoch',info['epoch']))/(len(branches)*cfg.max_epochs)})
+            return True
+        try:
+            update_job(job_id, {'current_step':'Đang sinh bộ Validation cố định trong RAM từ Validation Seed'})
+            with active_lock(get_cnn_runs_dir()/'ram_active'):
+                result = _train_ram(cfg, dynamic, benchmark, output, get_cnn_runs_dir()/'ram_active',progress_callback=progress,
+                                   cancel_check=lambda:self.is_cancel_requested(job_id))
+                if result['status'] != 'cancelled' and not self.is_cancel_requested(job_id):
+                    self._evaluate_cnn_scenarios(job_id, run_id, output, output, device=cfg.device, progress_start=.9)
+        finally:
+            self._register_cnn_scenario_artifacts(run_id, output)
+
     def _run_cnn_scenario_training(self, job_id: str, run_id: str, req: Dict[str, Any]) -> None:
         from Cnn.config import TrainConfig
         from Cnn.scenario_experiment import SCENARIOS, train_scenarios
         from Web.backend.repositories.db import get_dataset_record
 
+        dynamic = req.get('training_mode') == 'dynamic'
+        if dynamic and not req.get('scenario_dataset_ids'):
+            from Cnn.dynamic_training import fixed_benchmarks
+            from Web.backend.services.dataset_service import validate_and_import_dataset_from_path
+            fixed = fixed_benchmarks(get_cnn_runs_dir())
+            req['scenario_dataset_ids'] = {name: validate_and_import_dataset_from_path(str(path))['dataset_id'] for name,path in fixed.items()}
         ids = req["scenario_dataset_ids"]
         if not isinstance(ids, dict) or set(ids) != set(SCENARIOS) or any(
             not isinstance(value, str) or not value for value in ids.values()
@@ -906,14 +961,14 @@ class JobManager:
         if branch not in ("A", "B", "C", "ALL"):
             raise ValueError("Chọn nhánh A, B, C hoặc cả ba nhánh để huấn luyện.")
         branches = ["A", "B", "C"] if branch == "ALL" else [branch]
-        if req.get("optimizer", "adam") != "adam":
+        if not dynamic and req.get("optimizer", "adam") != "adam":
             raise ValueError("Huấn luyện theo kịch bản dùng Adam.")
 
         cfg = TrainConfig(
             branches=branches, training_seeds=[req.get("seed", 2026)],
-            max_epochs=req.get("epochs", 50), batch_size=req.get("batch_size", 64),
+            max_epochs=req.get("epochs", 40 if dynamic else 50), batch_size=req.get("batch_size", 64),
             learning_rate=req.get("learning_rate", 0.001), device=req.get("device", "auto"),
-            patience=req.get("early_stopping_patience", 8),
+            patience=req.get("early_stopping_patience", 8), weight_decay=1e-4 if dynamic else 0,
         )
         out_dir = get_cnn_runs_dir() / run_id
 
@@ -926,6 +981,7 @@ class JobManager:
             total = len(branches) * cfg.max_epochs
             update_job(job_id, {
                 "current_step": (
+                    (f"[Sinh động] Đã học {info.get('total_generated_frames',0):,} khung · VRAM {info.get('peak_vram_mb',0):.1f} MB · " if dynamic else '') +
                     f"Nhánh {info['branch']} ({branch_index + 1}/{len(branches)}) · Epoch {info['epoch']} · {values} · "
                     f"Thấp nhất: {info['val_macro_f1_worst']:.1%} · Tốt nhất: epoch {info['best_epoch']}"
                 ),
@@ -935,7 +991,16 @@ class JobManager:
             return True
 
         try:
-            result = train_scenarios(paths, cfg, out_dir, dataset_ids=ids, progress_callback=on_epoch)
+            if dynamic:
+                from Cnn.dynamic_training import DynamicConfig, train_dynamic
+                import torch
+                defaults = {} if torch.cuda.is_available() else {'batch_size':64,'samples_per_epoch':6144}
+                dyn = DynamicConfig(**{**defaults, **req.get('dynamic_config',{})})
+                cfg.batch_size = dyn.batch_size
+                result = train_dynamic(paths,cfg,dyn,out_dir,dataset_ids=ids,progress_callback=on_epoch,
+                    cancel_check=lambda:self.is_cancel_requested(job_id))
+            else:
+                result = train_scenarios(paths, cfg, out_dir, dataset_ids=ids, progress_callback=on_epoch)
             if result["status"] == "cancelled":
                 return
             self._evaluate_cnn_scenarios(job_id, run_id, out_dir, out_dir, device=cfg.device, progress_start=0.9)
@@ -957,6 +1022,18 @@ class JobManager:
                     kind=kind, mime_type=mime, file_path=path, run_id=run_id,
                 )
 
+        manifest_path=directory/'scenario_manifest.json'
+        if manifest_path.exists():
+            manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+            if manifest.get('persistent'):
+                for branch in manifest.get('branches',[]):
+                    for filename in ('best.pt','latest.pt'):
+                        path=get_cnn_runs_dir()/'ram_active'/f'branch_{branch}'/filename
+                        if path.is_file():
+                            register_artifact(artifact_id=f'art_cnn_{uuid.uuid4().hex[:10]}',
+                                name=f'ram_active/branch_{branch}/{filename}',kind='checkpoint',
+                                mime_type='application/octet-stream',file_path=path,run_id=run_id)
+
     def _evaluate_cnn_scenarios(self, job_id, run_id, source, output, *, device="auto", target_run_id=None,
                                 progress_start=0.0):
         from Cnn.scenario_experiment import evaluate_scenarios
@@ -972,6 +1049,15 @@ class JobManager:
             return True
 
         report = evaluate_scenarios(source, output_dir=output, device=device, progress_callback=on_progress)
+        manifest_path=source/'scenario_manifest.json'
+        if manifest_path.exists() and json.loads(manifest_path.read_text(encoding='utf-8')).get('persistent'):
+            from Cnn.ram_state import atomic_save
+            root=get_cnn_runs_dir()/'ram_active'
+            current_path=root/'scenario_evaluation.json'
+            previous=json.loads(current_path.read_text(encoding='utf-8')) if current_path.exists() else {}
+            updated={(r['branch'],r['scenario'],r['seed']) for r in report['results']}
+            combined={**report,'results':[r for r in previous.get('results',[]) if (r['branch'],r['scenario'],r['seed']) not in updated]+report['results']}
+            atomic_save(combined,current_path,json_file=True)
         rows = report["results"]
         branches = sorted({row["branch"] for row in rows})
         flat_metrics: Dict[str, Any] = {}
@@ -997,7 +1083,10 @@ class JobManager:
             "branch": ", ".join(branches),
             "metrics": flat_metrics,
             "summary": {
-                "experiment": "three_scenarios", "branches": branches, "dataset_name": "TH1 · TH2 · TH5",
+                "experiment": "three_scenarios", "branches": branches,
+                "dataset_name": "RAM · G1 / G2 / G3" if report.get('benchmark_protocol') else "TH1 · TH2 · TH5",
+                "storage": report.get('benchmark_protocol',{}).get('storage','dataset'),
+                "benchmark_protocol": report.get('benchmark_protocol'),
                 "scenario_dataset_ids": {key: value["dataset_id"] for key, value in report["scenario_datasets"].items()},
                 "target_run_id": target_run_id, "output_dir": stored_project_path(output), "evaluated_split": "test",
             },
@@ -1037,8 +1126,18 @@ class JobManager:
                     "progress_ratio": (offset + completed) / total})
                 return True
 
-            benchmark_scenario_run(directory, selected, benchmark_id=job_id,
-                warmup=req.get("warmup", 10), runs=req.get("num_runs", 50), progress_callback=progress)
+            manifest_p = directory / "scenario_manifest.json"
+            is_persistent = directory.name == "ram_active" or (
+                manifest_p.is_file() and json.loads(manifest_p.read_text(encoding="utf-8")).get("persistent")
+            )
+            if is_persistent:
+                from Cnn.ram_state import active_lock
+                with active_lock(get_cnn_runs_dir() / "ram_active"):
+                    benchmark_scenario_run(directory, selected, benchmark_id=job_id,
+                        warmup=req.get("warmup", 10), runs=req.get("num_runs", 50), progress_callback=progress)
+            else:
+                benchmark_scenario_run(directory, selected, benchmark_id=job_id,
+                    warmup=req.get("warmup", 10), runs=req.get("num_runs", 50), progress_callback=progress)
             offset += len(selected) * 3
             for owner in (run_id, target) if get_run(target) else (run_id,):
                 for filename, mime in (("scenario_latency.json", "application/json"), ("scenario_latency.csv", "text/csv")):
@@ -1061,8 +1160,16 @@ class JobManager:
         if (r_dir / "scenario_manifest.json").is_file():
             if split != "test":
                 raise ValueError("Đánh giá ba kịch bản dùng các tập test đã lưu.")
+            is_persistent = r_dir.name == "ram_active" or json.loads(
+                (r_dir / "scenario_manifest.json").read_text(encoding="utf-8")
+            ).get("persistent")
             try:
-                self._evaluate_cnn_scenarios(job_id, run_id, r_dir, r_dir, target_run_id=target_run_id)
+                if is_persistent:
+                    from Cnn.ram_state import active_lock
+                    with active_lock(get_cnn_runs_dir() / "ram_active"):
+                        self._evaluate_cnn_scenarios(job_id, run_id, r_dir, r_dir, target_run_id=target_run_id)
+                else:
+                    self._evaluate_cnn_scenarios(job_id, run_id, r_dir, r_dir, target_run_id=target_run_id)
             finally:
                 self._register_cnn_scenario_artifacts(run_id, r_dir)
                 if target_run_id and target_run_id != run_id and get_run(target_run_id):
